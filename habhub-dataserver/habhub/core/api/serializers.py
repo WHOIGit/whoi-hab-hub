@@ -1,5 +1,6 @@
 from rest_framework import serializers
-from datetime import datetime, timedelta
+from datetime import timedelta
+from django.utils import timezone
 
 from ..models import MapBookmark, TargetSpecies, DataLayer
 from habhub.stations.models import Datapoint
@@ -53,22 +54,19 @@ class MapBookmarkSerializer(serializers.ModelSerializer):
             "max_mean",
             "active_features",
             "relative_date_range",
+            "agreement",
         )
 
     def to_representation(self, obj):
         rep = super().to_representation(obj)
         # need to change the start/end dates if this is a relative date range bookmark
-        start_date = obj.start_date
-        end_date = obj.end_date
-
         if obj.relative_date_range:
-            print("Use relative date range: ", obj.relative_date_range)
-            today = datetime.today()
-            start_date = today - timedelta(days=obj.relative_date_range)
-            end_date = today
-
-        rep["start_date"] = start_date
-        rep["end_date"] = end_date
+            end_date = timezone.now()
+            start_date = end_date - timedelta(days=obj.relative_date_range)
+            # format the dates like the other datetime fields. The browsable API
+            # form expects strings, raw datetimes break it
+            rep["start_date"] = self.fields["start_date"].to_representation(start_date)
+            rep["end_date"] = self.fields["end_date"].to_representation(end_date)
         return rep
 
 

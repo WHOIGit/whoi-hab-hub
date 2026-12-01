@@ -195,6 +195,17 @@ class Metric(models.Model):
 
 class MapBookmark(models.Model):
     # data model to hold saved query variables to allow users to create bookmarkable links
+
+    # Model Agreement filter for the v2 IFCB API, see ModelAgreementMixin.agreement_options
+    AGREEMENT_ANY = "any"
+    AGREEMENT_MAJORITY = "majority"
+    AGREEMENT_STRICT = "strict"
+    AGREEMENT_CHOICES = [
+        (AGREEMENT_ANY, "Any"),
+        (AGREEMENT_MAJORITY, "Majority"),
+        (AGREEMENT_STRICT, "Strict"),
+    ]
+
     start_date = models.DateTimeField()
     end_date = models.DateTimeField()
     species = ArrayField(models.CharField(max_length=50))
@@ -207,6 +218,9 @@ class MapBookmark(models.Model):
     max_mean = models.CharField(max_length=20, default="mean")
     active_features = models.JSONField(null=True, blank=True)
     relative_date_range = models.PositiveIntegerField(null=True, blank=True)
+    agreement = models.CharField(
+        max_length=20, choices=AGREEMENT_CHOICES, default=AGREEMENT_MAJORITY
+    )
 
     class Meta:
         ordering = ["id"]
