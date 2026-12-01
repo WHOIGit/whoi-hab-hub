@@ -1,8 +1,11 @@
 import datetime
 import environ
+import hashlib
+import json
 import urllib.parse
 from dateutil.relativedelta import relativedelta
 from collections import OrderedDict
+from functools import cached_property
 from opensearchpy import OpenSearch, RequestsHttpConnection, AWSV4SignerAuth, helpers
 from requests_aws4auth import AWS4Auth
 
@@ -14,10 +17,11 @@ from rest_framework import status, viewsets
 from rest_framework.decorators import action
 
 # from rest_framework.reverse import reverse
-from rest_framework.exceptions import ValidationError
+from rest_framework.exceptions import NotFound, ValidationError
 from rest_framework.response import Response
 from rest_framework_gis.fields import GeometryField
 from .mixins import ScoresFiltersMixin
+from .paginators import BinsPagination
 from ..models import Dataset
 from ..api.cache_utils import create_cache_key
 from ..opensearch import (
@@ -30,7 +34,7 @@ from ..opensearch import (
     GRID_REDUCE_SCRIPT,
 )
 from habhub.core.constants import API_URL
-from habhub.core.models import TargetSpecies, Metric
+from habhub.core.models import MapBookmark, TargetSpecies, Metric
 
 env = environ.Env()
 
@@ -417,7 +421,7 @@ class ModelAgreementMixin(ScoresFiltersMixin):
         # parse the query params for the model agreement and species.
         # filter_species=False ignores the species param, for views that read it
         # themselves
-        query_params = self.request.query_params
+        query_params = self.query_params
 
         agreement = query_params.get("agreement", self.default_agreement)
         if agreement not in self.agreement_options:
@@ -860,10 +864,43 @@ class IfcbSpatialGridViewSet(ModelAgreementMixin, viewsets.ViewSet):
 DEFAULT_DASHBOARD_URL = "https://habon-ifcb.whoi.edu"
 
 
+def bookmark_query_params(bookmark):
+    # the IFCB query params for a MapBookmark's map filters
+    start_date, end_date = bookmark.get_date_range()
+    # skip species that have been removed from the TargetSpecies since the
+    # bookmark was saved
+    target_species = set(TargetSpecies.objects.values_list("species_id", flat=True))
+    species = [species for species in bookmark.species if species in target_species]
+    if bookmark.species and not species:
+        raise ValidationError(
+            {"bookmark": f"None of the bookmark's species are TargetSpecies: {', '.join(bookmark.species)}"}
+        )
+
+    params = {
+        "start_date": start_date.date().isoformat(),
+        "end_date": end_date.date().isoformat(),
+        "seasonal": "true" if bookmark.seasonal else "false",
+        "exclude_month_range": "true" if bookmark.exclude_month_range else "false",
+        "agreement": bookmark.agreement,
+    }
+    if species:
+        params["species"] = ",".join(species)
+    # the map view, older bookmarks don't have one and return every location
+    if bookmark.bbox_sw and bookmark.bbox_ne:
+        params["bbox_sw"] = ",".join(str(value) for value in bookmark.bbox_sw)
+        params["bbox_ne"] = ",".join(str(value) for value in bookmark.bbox_ne)
+    return params
+
+
 # API view to return IFCB Bin metadata and species results from AWS Opensearch, like
 # the v1 "ifcb-bins" endpoint, with the model agreement options from
 # ModelAgreementMixin. The detail view also returns the images that count for each
 # species, and "get_species_images" returns links to a species' images.
+# The list view takes a "bookmark" param (MapBookmark id) to return the Bins
+# matching the bookmark's date range, seasonal, species, agreement and map view
+# bounding box filters.
+# Other query params override the bookmark's. Pass "page" and/or "page_size" to
+# paginate the list, lists for a bookmark are always paginated.
 class IfcbBinViewSet(ModelAgreementMixin, viewsets.ViewSet):
     # Bin pids are the lookup value
     lookup_value_regex = "[^/]+"
@@ -872,6 +909,50 @@ class IfcbBinViewSet(ModelAgreementMixin, viewsets.ViewSet):
     default_date_range = relativedelta(months=1)
     # max number of images returned by get_species_images, same as v1
     images_limit = 30
+
+    # query params that select a page, not which Bins are returned
+    page_params = ("page", "page_size")
+
+    @cached_property
+    def bookmark(self):
+        # the MapBookmark for the bookmark param, None if it isn't set
+        bookmark_id = self.request.query_params.get("bookmark", None)
+        if not bookmark_id:
+            return None
+        try:
+            return MapBookmark.objects.get(pk=int(bookmark_id))
+        except (MapBookmark.DoesNotExist, ValueError):
+            raise NotFound(f"Bookmark not found: {bookmark_id}")
+
+    @cached_property
+    def query_params(self):
+        # the request's query params, added to the bookmark's if the bookmark
+        # param is set. Detail views ignore the bookmark.
+        if getattr(self, "action", None) != "list" or not self.bookmark:
+            return self.request.query_params
+        params = bookmark_query_params(self.bookmark)
+        params.update(
+            (key, value)
+            for key, value in self.request.query_params.items()
+            if key != "bookmark"
+        )
+        return params
+
+    def is_paginated(self):
+        return self.bookmark is not None or any(
+            param in self.request.query_params for param in self.page_params
+        )
+
+    def list_cache_key(self):
+        # the full list is cached once for all its pages, using the query params
+        # after the bookmark is applied
+        params = {
+            key: value
+            for key, value in self.query_params.items()
+            if key not in self.page_params
+        }
+        params_hash = hashlib.md5(json.dumps(params, sort_keys=True).encode()).hexdigest()
+        return f"{self.request.path}:{params_hash}:0"
 
     def get_datasets(self):
         # HABhub Datasets by IFCB Dashboard ID
@@ -950,34 +1031,51 @@ class IfcbBinViewSet(ModelAgreementMixin, viewsets.ViewSet):
 
     def list(self, request):
         # all Bins matching the query params, newest first like v1
-        cache_key = create_cache_key(request)
-        cached_data = cache.get(cache_key)
-        if cached_data:
+        cache_key = self.list_cache_key()
+        geojson = cache.get(cache_key)
+        if geojson:
             print("CACHE HIT")
-            return Response(cached_data)
+        else:
+            options = self.get_options()
+            try:
+                bins = self.fetch_bins(options)
+            except Exception as err:
+                return self.error_response(err)
 
-        options = self.get_options()
-        try:
-            bins = self.fetch_bins(options)
-        except Exception as err:
-            return self.error_response(err)
+            datasets = self.get_datasets()
+            bins.sort(key=lambda bin_data: (bin_data["sampleTime"], bin_data["binPid"]), reverse=True)
 
-        datasets = self.get_datasets()
-        bins.sort(key=lambda bin_data: (bin_data["sampleTime"], bin_data["binPid"]), reverse=True)
+            geojson = OrderedDict()
+            # must be "FeatureCollection" according to GeoJSON spec
+            geojson["type"] = "FeatureCollection"
+            geojson["metadata"] = OrderedDict(
+                agreement=options["agreement"],
+                score_thresholds=self.format_score_thresholds(options),
+            )
+            geojson["features"] = [
+                self.build_feature(bin_data, options, datasets) for bin_data in bins
+            ]
+            cache.set(cache_key, geojson, self.cache_timeout)
 
-        geojson = OrderedDict()
-        # must be "FeatureCollection" according to GeoJSON spec
-        geojson["type"] = "FeatureCollection"
-        geojson["metadata"] = OrderedDict(
-            agreement=options["agreement"],
-            score_thresholds=self.format_score_thresholds(options),
-        )
-        geojson["features"] = [
-            self.build_feature(bin_data, options, datasets) for bin_data in bins
-        ]
+        if not self.is_paginated():
+            return Response(geojson)
 
-        cache.set(cache_key, geojson, self.cache_timeout)
-        return Response(geojson)
+        paginator = BinsPagination()
+        features = paginator.paginate_queryset(geojson["features"], request, view=self)
+        page = OrderedDict(type=geojson["type"], metadata=OrderedDict(geojson["metadata"]))
+        if self.bookmark:
+            # the filters the bookmark set, after any query params overrides
+            page["metadata"]["bookmark"] = self.bookmark.id
+            page["metadata"]["filters"] = {
+                key: value
+                for key, value in self.query_params.items()
+                if key not in self.page_params
+            }
+        page["count"] = paginator.page.paginator.count
+        page["next"] = paginator.get_next_link()
+        page["previous"] = paginator.get_previous_link()
+        page["features"] = features
+        return Response(page)
 
     def retrieve(self, request, pk=None):
         # one Bin by pid, with the images for each species

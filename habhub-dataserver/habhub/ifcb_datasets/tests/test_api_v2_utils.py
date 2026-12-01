@@ -5,7 +5,13 @@ from django.utils import timezone
 from rest_framework.request import Request
 from rest_framework.test import APIRequestFactory
 
-from habhub.ifcb_datasets.api2.mixins import ScoresFiltersMixin, get_seasonal_ranges
+from rest_framework.exceptions import ValidationError
+
+from habhub.ifcb_datasets.api2.mixins import (
+    ScoresFiltersMixin,
+    get_bounding_box,
+    get_seasonal_ranges,
+)
 from habhub.ifcb_datasets.api2.views import (
     IfcbBinViewSet,
     IfcbSpatialGridViewSet,
@@ -123,6 +129,44 @@ class TestScoresFilters:
             datetime.date.fromisoformat(start), datetime.date.fromisoformat(end), exclude
         )
         assert ranges == [{"gte": gte, "lte": lte} for gte, lte in expected]
+
+    def test_bbox_is_not_rounded(self):
+        query = filters_for(
+            ScoresFiltersMixin, {"bbox_sw": "-70.123456,43.987654", "bbox_ne": "-69.5,44.25"}
+        )
+        assert query["query"]["bool"]["filter"]["geo_bounding_box"]["point"] == {
+            "bottom_left": [-70.123456, 43.987654],
+            "top_right": [-69.5, 44.25],
+        }
+
+    def test_invalid_bbox(self):
+        with pytest.raises(ValidationError):
+            filters_for(ScoresFiltersMixin, {"bbox_sw": "abc", "bbox_ne": "-69,44"})
+
+    @pytest.mark.parametrize(
+        "sw, ne, expected",
+        [
+            ("-71,41", "-69,43", {"bottom_left": [-71, 41], "top_right": [-69, 43]}),
+            # MapLibre bounds past 180 after scrolling around the world
+            ("-431,41", "-429,43", {"bottom_left": [-71, 41], "top_right": [-69, 43]}),
+            # crossing the 180 degree meridian, ex: the Aleutians. West > east
+            ("170,50", "190,56", {"bottom_left": [170, 50], "top_right": [-170, 56]}),
+            ("170,50", "180,56", {"bottom_left": [170, 50], "top_right": [180, 56]}),
+            # zoomed out past the whole world width, only filter by latitude
+            ("-300,-60", "200,70", {"bottom_left": [-180, -60], "top_right": [180, 70]}),
+            ("-300,-90", "200,90", None),
+        ],
+    )
+    def test_bounding_box(self, sw, ne, expected):
+        assert get_bounding_box(sw, ne) == expected
+
+    @pytest.mark.parametrize(
+        "sw, ne",
+        [("-71,95", "-69,96"), ("-71,43", "-69,41"), ("-71", "-69,43"), ("a,b", "-69,43")],
+    )
+    def test_bounding_box_errors(self, sw, ne):
+        with pytest.raises(ValidationError):
+            get_bounding_box(sw, ne)
 
     def test_dataset_species_and_bbox_filters(self):
         query = filters_for(

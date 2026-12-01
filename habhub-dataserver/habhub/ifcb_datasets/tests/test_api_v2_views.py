@@ -1,6 +1,10 @@
 import copy
+import datetime
 
 import pytest
+from django.utils import timezone
+
+from habhub.core.models import MapBookmark
 
 from habhub.ifcb_datasets.opensearch import SCORES_INDEX_NAME, SUMMARY_INDEX_NAME
 
@@ -309,6 +313,112 @@ class TestBins:
         }
         # images are only requested in the detail view
         assert "includeImages" not in script_field_params(bin_responses.searches_for(SUMMARY_INDEX_NAME)[0])
+
+    def test_list_not_paginated_by_default(self, api_client, bin_responses):
+        data = api_client.get("/api/v2/ifcb-bins/", DATE_PARAMS).json()
+        assert "count" not in data
+        assert len(data["features"]) == 2
+
+    def test_list_pages(self, api_client, bin_responses):
+        response = api_client.get("/api/v2/ifcb-bins/", dict(DATE_PARAMS, page_size=1))
+        data = response.json()
+        assert data["count"] == 2
+        assert [feature["id"] for feature in data["features"]] == ["BIN2"]
+        assert "page=2" in data["next"]
+        assert data["previous"] is None
+
+        page_2 = api_client.get("/api/v2/ifcb-bins/", dict(DATE_PARAMS, page_size=1, page=2)).json()
+        assert [feature["id"] for feature in page_2["features"]] == ["BIN1"]
+        assert page_2["next"] is None
+        # the pages share one Opensearch query
+        assert len(bin_responses.searches_for(SUMMARY_INDEX_NAME)) == 1
+
+    def make_bookmark(self, **fields):
+        return MapBookmark.objects.create(
+            **dict(
+                {
+                    "start_date": datetime.datetime(2026, 6, 1, tzinfo=datetime.UTC),
+                    "end_date": datetime.datetime(2026, 7, 31, tzinfo=datetime.UTC),
+                    "species": ["Karenia", "Removed_species"],
+                    "data_layers": ["cell_concentration_spatialgrid_layer"],
+                    "latitude": 42.89,
+                    "longitude": -69.75,
+                    "zoom": 6.7,
+                    "seasonal": True,
+                    "agreement": "strict",
+                },
+                **fields,
+            )
+        )
+
+    def test_bookmark(self, api_client, bin_responses):
+        bookmark = self.make_bookmark()
+        response = api_client.get("/api/v2/ifcb-bins/", {"bookmark": bookmark.pk})
+
+        assert response.status_code == 200
+        data = response.json()
+        # bookmark lists are always paginated
+        assert data["count"] == 2
+        assert data["metadata"]["bookmark"] == bookmark.pk
+        assert data["metadata"]["filters"] == {
+            "startDate": "2026-06-01",
+            "endDate": "2026-07-31",
+            "seasonal": "true",
+            "excludeMonthRange": "false",
+            "agreement": "strict",
+            # removed species are skipped
+            "species": "Karenia",
+        }
+
+        search = bin_responses.searches_for(SUMMARY_INDEX_NAME)[0]
+        params = script_field_params(search)
+        assert params["agreement"] == "strict"
+        assert params["species"] == ["Karenia"]
+        # the seasonal date filter
+        date_query = search["body"]["query"]["bool"]["must"][0]["bool"]
+        assert date_query["filter"] == [
+            {"range": {"sampleTime": {"gte": "2026-06-01", "lte": "2026-07-31"}}}
+        ]
+
+    def test_bookmark_bounding_box(self, api_client, bin_responses):
+        bookmark = self.make_bookmark(bbox_sw=[-70.5, 43.5], bbox_ne=[-69.5, 44.5])
+        data = api_client.get("/api/v2/ifcb-bins/", {"bookmark": bookmark.pk}).json()
+        assert data["metadata"]["filters"]["bboxSw"] == "-70.5,43.5"
+        assert data["metadata"]["filters"]["bboxNe"] == "-69.5,44.5"
+        query = bin_responses.searches_for(SUMMARY_INDEX_NAME)[0]["body"]["query"]["bool"]
+        assert query["filter"] == {
+            "geo_bounding_box": {
+                "point": {"bottom_left": [-70.5, 43.5], "top_right": [-69.5, 44.5]}
+            }
+        }
+
+    def test_bookmark_without_bounding_box(self, api_client, bin_responses):
+        bookmark = self.make_bookmark()
+        data = api_client.get("/api/v2/ifcb-bins/", {"bookmark": bookmark.pk}).json()
+        assert "bboxSw" not in data["metadata"]["filters"]
+        query = bin_responses.searches_for(SUMMARY_INDEX_NAME)[0]["body"]["query"]["bool"]
+        assert "filter" not in query
+
+    def test_bookmark_params_can_be_overridden(self, api_client, bin_responses):
+        bookmark = self.make_bookmark()
+        data = api_client.get("/api/v2/ifcb-bins/", {"bookmark": bookmark.pk, "agreement": "any"}).json()
+        assert data["metadata"]["agreement"] == "any"
+        assert script_field_params(bin_responses.searches_for(SUMMARY_INDEX_NAME)[0])["agreement"] == "any"
+
+    def test_relative_date_bookmark(self, api_client, bin_responses):
+        bookmark = self.make_bookmark(relative_date_range=30, seasonal=False)
+        filters = api_client.get("/api/v2/ifcb-bins/", {"bookmark": bookmark.pk}).json()["metadata"]["filters"]
+        today = timezone.now().date()
+        assert filters["endDate"] == today.isoformat()
+        assert filters["startDate"] == (today - datetime.timedelta(days=30)).isoformat()
+
+    def test_unknown_bookmark(self, api_client, bin_responses):
+        assert api_client.get("/api/v2/ifcb-bins/", {"bookmark": 999}).status_code == 404
+        assert api_client.get("/api/v2/ifcb-bins/", {"bookmark": "abc"}).status_code == 404
+
+    def test_bookmark_without_target_species(self, api_client, bin_responses):
+        bookmark = self.make_bookmark(species=["Removed_species"])
+        assert api_client.get("/api/v2/ifcb-bins/", {"bookmark": bookmark.pk}).status_code == 400
 
     def test_retrieve(self, api_client, bin_responses):
         # date params don't apply to a single Bin

@@ -45,3 +45,10 @@ class ScorePaginator(PageNumberPagination):
             queryset = queryset.offset(self.offset)
 
         return list(queryset.execute())
+
+
+class BinsPagination(PageNumberPagination):
+    # IfcbBinViewSet list pages, same page sizes as the v1 API
+    page_size = 100
+    page_size_query_param = "page_size"
+    max_page_size = 1000

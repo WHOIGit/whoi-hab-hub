@@ -1,10 +1,12 @@
 from colour import Color
+from datetime import timedelta
 from decimal import Decimal
 from django.db import models, transaction
 from django.core.exceptions import ValidationError
 from django.core.validators import MinValueValidator
 from django.contrib.postgres.fields import ArrayField
 from django.core.cache import cache
+from django.utils import timezone
 from colorfield.fields import ColorField
 
 from config import celery_app
@@ -221,9 +223,27 @@ class MapBookmark(models.Model):
     agreement = models.CharField(
         max_length=20, choices=AGREEMENT_CHOICES, default=AGREEMENT_MAJORITY
     )
+    # map view bounding box corners as [longitude, latitude], from MapLibre's
+    # map.getBounds(). Used to filter the IFCB data to the area the user saw
+    bbox_sw = ArrayField(
+        models.FloatField(), size=2, null=True, blank=True,
+        help_text="South-west corner of the map view: [longitude, latitude]",
+    )
+    bbox_ne = ArrayField(
+        models.FloatField(), size=2, null=True, blank=True,
+        help_text="North-east corner of the map view: [longitude, latitude]",
+    )
 
     class Meta:
         ordering = ["id"]
 
     def __str__(self):
         return f"ID: {self.id}"
+
+    def get_date_range(self):
+        # start and end datetimes, a relative date range bookmark is the last
+        # relative_date_range days
+        if self.relative_date_range:
+            end_date = timezone.now()
+            return end_date - timedelta(days=self.relative_date_range), end_date
+        return self.start_date, self.end_date

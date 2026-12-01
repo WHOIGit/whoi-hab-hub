@@ -2,6 +2,45 @@ import calendar
 import datetime
 from dateutil.relativedelta import relativedelta
 from django.utils import timezone
+from rest_framework.exceptions import ValidationError
+
+
+def parse_point(value, param):
+    # "lng,lat" query param value to [lng, lat] floats
+    try:
+        lng, lat = (float(part) for part in value.split(","))
+    except ValueError:
+        raise ValidationError({param: "Must be longitude,latitude"})
+    if not -90 <= lat <= 90:
+        raise ValidationError({param: "Latitude must be between -90 and 90"})
+    return [lng, lat]
+
+
+def normalize_longitude(lng):
+    # wrap a longitude into -180 to 180, MapLibre bounds can go past 180 when the
+    # map is scrolled around the world
+    return (lng + 180) % 360 - 180
+
+
+def get_bounding_box(bbox_sw, bbox_ne):
+    # Opensearch geo_bounding_box corners for the "lng,lat" bbox_sw/bbox_ne params,
+    # like MapLibre's map.getBounds(). Returns None if the box covers the whole
+    # world. A box that crosses the 180 degree meridian has west > east, which
+    # Opensearch handles.
+    west, south = parse_point(bbox_sw, "bbox_sw")
+    east, north = parse_point(bbox_ne, "bbox_ne")
+    if south > north:
+        raise ValidationError({"bbox_sw": "Must be south of bbox_ne"})
+    if east - west >= 360:
+        if south <= -90 and north >= 90:
+            return None
+        west, east = -180, 180
+    else:
+        west, east = normalize_longitude(west), normalize_longitude(east)
+        # keep the east edge on 180 instead of wrapping it to -180
+        if east == -180:
+            east = 180
+    return {"bottom_left": [west, south], "top_right": [east, north]}
 
 
 def same_day_in_year(date, year):
@@ -38,28 +77,34 @@ class ScoresFiltersMixin:
     # date range to use if the start_date param isn't set
     default_date_range = relativedelta(years=1)
 
+    @property
+    def query_params(self):
+        # the query params to filter by, views can add to the request's query
+        # params, ex: IfcbBinViewSet's bookmark param
+        return self.request.query_params
+
     def handle_query_param_filters(self):
-        species = self.request.query_params.get("species", None)
-        dataset_id = self.request.query_params.get("dataset_id", None)
-        model_id = self.request.query_params.get("model_id", None)
+        species = self.query_params.get("species", None)
+        dataset_id = self.query_params.get("dataset_id", None)
+        model_id = self.query_params.get("model_id", None)
         # score threshold
-        score_gte = self.request.query_params.get("score_gte", None)
+        score_gte = self.query_params.get("score_gte", None)
         # date parameters
-        start_date = self.request.query_params.get("start_date", None)
-        end_date = self.request.query_params.get("end_date", None)
-        seasonal = self.request.query_params.get("seasonal", None) == "true"
+        start_date = self.query_params.get("start_date", None)
+        end_date = self.query_params.get("end_date", None)
+        seasonal = self.query_params.get("seasonal", None) == "true"
         exclude_month_range = (
-            self.request.query_params.get("exclude_month_range", None) == "true"
+            self.query_params.get("exclude_month_range", None) == "true"
         )
         # integer to divide the total dataset bins by to smooth out long term graphs/improve performance
-        smoothing_factor = self.request.query_params.get("smoothing_factor", 1)
-        bbox_nw = self.request.query_params.get("bbox_nw", None)
-        bbox_ne = self.request.query_params.get("bbox_ne", None)
-        bbox_sw = self.request.query_params.get("bbox_sw", None)
-        bbox_se = self.request.query_params.get("bbox_se", None)
-        limit_start_date = self.request.query_params.get("limit_start_date", None)
+        smoothing_factor = self.query_params.get("smoothing_factor", 1)
+        bbox_nw = self.query_params.get("bbox_nw", None)
+        bbox_ne = self.query_params.get("bbox_ne", None)
+        bbox_sw = self.query_params.get("bbox_sw", None)
+        bbox_se = self.query_params.get("bbox_se", None)
+        limit_start_date = self.query_params.get("limit_start_date", None)
         # parameter to paginate Open Search results
-        search_after = self.request.query_params.get("search_after", None)
+        search_after = self.query_params.get("search_after", None)
 
         if start_date:
             start_date_obj = datetime.datetime.strptime(start_date, "%Y-%m-%d").date()
@@ -125,16 +170,13 @@ class ScoresFiltersMixin:
             model_query = {"terms": {"modelId": model_list}}
 
         # bounding box geo filtering
+        bbox_query = None
         if bbox_sw and bbox_ne:
-            bottom_left = bbox_sw.split(",")
-            bottom_left = [round(float(i), 2) for i in bottom_left]
-            top_right = bbox_ne.split(",")
-            top_right = [round(float(i), 2) for i in top_right]
-            bbox_query = {
-                "geo_bounding_box": {
-                    "point": {"bottom_left": bottom_left, "top_right": top_right}
-                }
-            }
+            # exact corners, no rounding, so Bins on the edge of the map view
+            # aren't dropped
+            bounding_box = get_bounding_box(bbox_sw, bbox_ne)
+            if bounding_box:
+                bbox_query = {"geo_bounding_box": {"point": bounding_box}}
 
         # build the Elastic Search "must" array
         must_array = [date_query]
@@ -143,7 +185,7 @@ class ScoresFiltersMixin:
         must_array.append(model_query) if model_id else False
         must_array.append(score_query) if score_gte else False
         # build the ES filter array
-        filter_obj = bbox_query if bbox_sw and bbox_ne else False
+        filter_obj = bbox_query
         # build the ES bool object
         bool = {"must": must_array}
         if filter_obj:

@@ -1,6 +1,4 @@
 from rest_framework import serializers
-from datetime import timedelta
-from django.utils import timezone
 
 from ..models import MapBookmark, TargetSpecies, DataLayer
 from habhub.stations.models import Datapoint
@@ -55,14 +53,32 @@ class MapBookmarkSerializer(serializers.ModelSerializer):
             "active_features",
             "relative_date_range",
             "agreement",
+            "bbox_sw",
+            "bbox_ne",
         )
+
+    def validate(self, data):
+        # the map view bounding box needs both corners, see get_bounding_box()
+        # for how the API applies it
+        bbox_sw = data.get("bbox_sw", getattr(self.instance, "bbox_sw", None))
+        bbox_ne = data.get("bbox_ne", getattr(self.instance, "bbox_ne", None))
+        if bool(bbox_sw) != bool(bbox_ne):
+            raise serializers.ValidationError("bbox_sw and bbox_ne must be set together")
+        if bbox_sw and bbox_ne:
+            for field, corner in (("bbox_sw", bbox_sw), ("bbox_ne", bbox_ne)):
+                if len(corner) != 2:
+                    raise serializers.ValidationError({field: "Must be [longitude, latitude]"})
+                if not -90 <= corner[1] <= 90:
+                    raise serializers.ValidationError({field: "Latitude must be between -90 and 90"})
+            if bbox_sw[1] > bbox_ne[1]:
+                raise serializers.ValidationError({"bbox_sw": "Must be south of bbox_ne"})
+        return data
 
     def to_representation(self, obj):
         rep = super().to_representation(obj)
         # need to change the start/end dates if this is a relative date range bookmark
         if obj.relative_date_range:
-            end_date = timezone.now()
-            start_date = end_date - timedelta(days=obj.relative_date_range)
+            start_date, end_date = obj.get_date_range()
             # format the dates like the other datetime fields. The browsable API
             # form expects strings, raw datetimes break it
             rep["start_date"] = self.fields["start_date"].to_representation(start_date)

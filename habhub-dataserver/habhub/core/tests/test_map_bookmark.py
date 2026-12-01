@@ -56,3 +56,32 @@ class TestMapBookmarkDates:
         data = APIClient().get(f"{URL}{pk}/").json()
         assert data["startDate"] != "2026-06-01T00:00:00Z"
         assert isinstance(data["startDate"], str) and data["startDate"].endswith("Z")
+
+
+class TestMapBookmarkBoundingBox:
+    def test_saves_bounding_box(self):
+        response = create(bboxSw=[-70.5, 43.5], bboxNe=[-69.5, 44.5])
+        assert response.status_code == 201
+        data = APIClient().get(f"{URL}{response.json()['id']}/").json()
+        assert data["bboxSw"] == [-70.5, 43.5]
+        assert data["bboxNe"] == [-69.5, 44.5]
+
+    def test_bounding_box_is_optional(self):
+        data = create().json()
+        assert data["bboxSw"] is None
+        assert data["bboxNe"] is None
+
+    @pytest.mark.parametrize(
+        "fields",
+        [
+            # both corners are needed
+            {"bboxSw": [-70.5, 43.5]},
+            # [longitude, latitude]
+            {"bboxSw": [-70.5], "bboxNe": [-69.5, 44.5]},
+            {"bboxSw": [-70.5, 95], "bboxNe": [-69.5, 96]},
+            # south of the north-east corner
+            {"bboxSw": [-70.5, 44.5], "bboxNe": [-69.5, 43.5]},
+        ],
+    )
+    def test_invalid_bounding_box(self, fields):
+        assert create(**fields).status_code == 400
