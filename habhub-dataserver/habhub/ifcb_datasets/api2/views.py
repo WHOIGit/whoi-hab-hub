@@ -78,100 +78,199 @@ def connect_opensearch():
     return os_client
 
 
-# API view to return base species score resutls from AWS Opensearch
-class SpeciesScoresIndexViewSet(ScoresFiltersMixin, viewsets.ViewSet):
-    def list(self, request):
-        os_client = connect_opensearch()
-        index_name = "species-scores"
+def bookmark_query_params(bookmark):
+    # the IFCB query params for a MapBookmark's map filters
+    start_date, end_date = bookmark.get_date_range()
+    # skip species that have been removed from the TargetSpecies since the
+    # bookmark was saved
+    target_species = set(TargetSpecies.objects.values_list("species_id", flat=True))
+    species = [species for species in bookmark.species if species in target_species]
+    if bookmark.species and not species:
+        raise ValidationError(
+            {"bookmark": f"None of the bookmark's species are TargetSpecies: {', '.join(bookmark.species)}"}
+        )
 
-        # set up initial pagination options
-        per_page = 100  # result per page returned by OS
-        query_params = request.query_params.dict()
-        query_params.pop("search_after", None)
-        query_params.pop("page", None)
+    params = {
+        "start_date": start_date.date().isoformat(),
+        "end_date": end_date.date().isoformat(),
+        "seasonal": "true" if bookmark.seasonal else "false",
+        "exclude_month_range": "true" if bookmark.exclude_month_range else "false",
+        "agreement": bookmark.agreement,
+    }
+    if species:
+        params["species"] = ",".join(species)
+    # the map view, older bookmarks don't have one and return every location
+    if bookmark.bbox_sw and bookmark.bbox_ne:
+        params["bbox_sw"] = ",".join(str(value) for value in bookmark.bbox_sw)
+        params["bbox_ne"] = ",".join(str(value) for value in bookmark.bbox_ne)
+    return params
+
+
+# mixin for list views that take a "bookmark" param (MapBookmark id) to filter by
+# the bookmark's date range, seasonal, species, agreement and map view bounding box.
+# Other query params override the bookmark's. Detail views ignore the bookmark.
+class BookmarkFiltersMixin:
+    # query params that select a page, not which results are returned
+    page_params = ("page", "page_size")
+    # bookmark filters the view doesn't use
+    ignored_bookmark_params = ()
+
+    @cached_property
+    def bookmark(self):
+        # the MapBookmark for the bookmark param, None if it isn't set
+        bookmark_id = self.request.query_params.get("bookmark", None)
+        if not bookmark_id:
+            return None
+        try:
+            return MapBookmark.objects.get(pk=int(bookmark_id))
+        except (MapBookmark.DoesNotExist, ValueError):
+            raise NotFound(f"Bookmark not found: {bookmark_id}")
+
+    @cached_property
+    def query_params(self):
+        # the request's query params, added to the bookmark's if the bookmark
+        # param is set
+        if getattr(self, "action", None) != "list" or not self.bookmark:
+            return self.request.query_params
+        params = {
+            key: value
+            for key, value in bookmark_query_params(self.bookmark).items()
+            if key not in self.ignored_bookmark_params
+        }
+        params.update(
+            (key, value)
+            for key, value in self.request.query_params.items()
+            if key != "bookmark"
+        )
+        return params
+
+    def get_filters(self):
+        # the query params that filter the results, after the bookmark is applied
+        return {
+            key: value
+            for key, value in self.query_params.items()
+            if key not in self.page_params
+        }
+
+
+# API view to return base species score resutls from AWS Opensearch. Takes the
+# BookmarkFiltersMixin "bookmark" param.
+class SpeciesScoresIndexViewSet(BookmarkFiltersMixin, ScoresFiltersMixin, viewsets.ViewSet):
+    # Pages through the image score documents with Opensearch search_after.
+    # The sort needs a unique key so a page can end in the middle of a Bin: Bins
+    # have thousands of documents with the same sampleTime, one per image per model.
+    # The cursor params are the sort values of the last ("search_after") or first
+    # ("search_before") document of the current page, comma separated.
+    index_name = "species-scores"
+    # the cursors select a page too
+    page_params = ("page", "page_size", "search_after", "search_before")
+    # model agreement only applies to the Bin results, this returns every model's
+    # records
+    ignored_bookmark_params = ("agreement",)
+    # records per page, set with the page_size param. Opensearch can't return more
+    # than its max_result_window (10,000) documents per search
+    default_page_size = 1000
+    max_page_size = 10000
+    sort_fields = ("sampleTime", "imagePid", "modelId")
+
+    def parse_cursor(self, param):
+        value = self.request.query_params.get(param, None)
+        if value is None:
+            return None
+        cursor = value.split(",")
+        if len(cursor) != len(self.sort_fields) or not all(cursor):
+            raise ValidationError(
+                {param: "Invalid cursor, use the next/previous links from the last response"}
+            )
+        return cursor
+
+    def page_link(self, base_params, **params):
         relative_link = reverse("api_v2:ifcb-species-scores-list")
-        print("link", relative_link)
-        link = f"{API_URL}{relative_link}"
-        print(link)
-        uri = f"{link}?{urllib.parse.urlencode(query_params)}"
+        return f"{API_URL}{relative_link}?{urllib.parse.urlencode(dict(base_params, **params))}"
 
-        current_page = int(request.query_params.get("page", 1))
-        prev_page = current_page - 1
-        next_page = current_page + 1
+    def list(self, request):
+        search_after = self.parse_cursor("search_after")
+        search_before = self.parse_cursor("search_before")
+        if search_after and search_before:
+            raise ValidationError("Use search_after or search_before, not both")
+        try:
+            current_page = max(int(request.query_params.get("page", 1)), 1)
+        except ValueError:
+            raise ValidationError({"page": "Must be a number"})
+        try:
+            page_size = int(request.query_params.get("page_size", self.default_page_size))
+        except ValueError:
+            raise ValidationError({"page_size": "Must be a number"})
+        if not 1 <= page_size <= self.max_page_size:
+            raise ValidationError(
+                {"page_size": f"Must be between 1 and {self.max_page_size}"}
+            )
 
-        current_search_after = request.query_params.get("search_after", None)
-
-        prev_link = None
-        next_link = None
-
-        # build the query
-        # filter the query parameters
         query = self.handle_query_param_filters()
-        # add sorting
-        sort = [
-            {
-                "sampleTime": {
-                    "order": "asc",
-                }
-            }
-        ]
-
-        query["sort"] = sort
+        # search_before pages backwards: search in reverse order after the first
+        # document of the current page, then reverse the results
+        order = "desc" if search_before else "asc"
+        query["sort"] = [{field: {"order": order}} for field in self.sort_fields]
+        query["size"] = page_size
+        query.pop("search_after", None)
+        if search_after or search_before:
+            query["search_after"] = search_after or search_before
 
         try:
-            # search the DB
-            # use search_after to paginate through all results
-            print("search the DB", os_client)
-            response = os_client.search(body=query, index=index_name, size=100)
-            # print(response)
-            results = response["hits"]["hits"]
-            total_hits = response["hits"]["total"]["value"]
-            # create next/prev link using the "sort" value from OS
-            last_element = response["hits"]["hits"][-1]
-
-            next_sort = last_element["sort"][0]
-
-            print(last_element, next_sort)
-
-            if current_page == 1:
-                prev_link = None
-            elif current_page == 2:
-                prev_link = uri
-            else:
-                prev_link = (
-                    f"{uri}&search_after={current_search_after}&page={prev_page}"
-                )
-
-            if len(results) < per_page:
-                next_link = None
-            else:
-                next_link = f"{uri}&search_after={next_sort}&page={next_page}"
-
-            # use scan to get more than 10000 responses
-            # response = helpers.scan(
-            #    os_client, index=index_name, scroll="10m", size=1000, query=query
-            # )
-            # data = list(response)
-
-            api_response = {
-                "links": {
-                    "next": next_link,
-                    "previous": prev_link,
-                },
-                "totalHits": total_hits,
-                "page": current_page,
-                "results": results,
-            }
+            response = connect_opensearch().search(body=query, index=self.index_name)
         except Exception as err:
             print("Search error", err)
             return Response(
-                {
-                    "statusCode": 400,
-                    "body": "Error Running Query",
-                }
+                {"statusCode": 502, "body": "Error Running Query"},
+                status=status.HTTP_502_BAD_GATEWAY,
             )
 
-        return Response(api_response)
+        results = response["hits"]["hits"]
+        if search_before:
+            results.reverse()
+        total_hits = response["hits"]["total"]["value"]
+
+        # query params for the next/previous links, without the cursor
+        base_params = {
+            key: value
+            for key, value in request.query_params.items()
+            if key not in ("search_after", "search_before", "page")
+        }
+
+        def cursor(hit):
+            return ",".join(str(value) for value in hit["sort"])
+
+        next_link = None
+        prev_link = None
+        if results:
+            # a full page could be followed by more, an empty next page just
+            # returns no results. Paging backwards always has a next page.
+            if search_before or len(results) == page_size:
+                next_link = self.page_link(
+                    base_params, search_after=cursor(results[-1]), page=current_page + 1
+                )
+            if current_page == 2:
+                prev_link = self.page_link(base_params)
+            elif current_page > 2:
+                prev_link = self.page_link(
+                    base_params, search_before=cursor(results[0]), page=current_page - 1
+                )
+
+        data = {
+            "links": {
+                "next": next_link,
+                "previous": prev_link,
+            },
+            "totalHits": total_hits,
+            "page": current_page,
+            "pageSize": page_size,
+        }
+        if self.bookmark:
+            # the filters the bookmark set, after any query params overrides
+            data["bookmark"] = self.bookmark.id
+            data["filters"] = self.get_filters()
+        data["results"] = results
+        return Response(data)
 
 
 # API view to return species scorer resutls from AWS Opensearch
@@ -864,34 +963,6 @@ class IfcbSpatialGridViewSet(ModelAgreementMixin, viewsets.ViewSet):
 DEFAULT_DASHBOARD_URL = "https://habon-ifcb.whoi.edu"
 
 
-def bookmark_query_params(bookmark):
-    # the IFCB query params for a MapBookmark's map filters
-    start_date, end_date = bookmark.get_date_range()
-    # skip species that have been removed from the TargetSpecies since the
-    # bookmark was saved
-    target_species = set(TargetSpecies.objects.values_list("species_id", flat=True))
-    species = [species for species in bookmark.species if species in target_species]
-    if bookmark.species and not species:
-        raise ValidationError(
-            {"bookmark": f"None of the bookmark's species are TargetSpecies: {', '.join(bookmark.species)}"}
-        )
-
-    params = {
-        "start_date": start_date.date().isoformat(),
-        "end_date": end_date.date().isoformat(),
-        "seasonal": "true" if bookmark.seasonal else "false",
-        "exclude_month_range": "true" if bookmark.exclude_month_range else "false",
-        "agreement": bookmark.agreement,
-    }
-    if species:
-        params["species"] = ",".join(species)
-    # the map view, older bookmarks don't have one and return every location
-    if bookmark.bbox_sw and bookmark.bbox_ne:
-        params["bbox_sw"] = ",".join(str(value) for value in bookmark.bbox_sw)
-        params["bbox_ne"] = ",".join(str(value) for value in bookmark.bbox_ne)
-    return params
-
-
 # API view to return IFCB Bin metadata and species results from AWS Opensearch, like
 # the v1 "ifcb-bins" endpoint, with the model agreement options from
 # ModelAgreementMixin. The detail view also returns the images that count for each
@@ -901,7 +972,7 @@ def bookmark_query_params(bookmark):
 # bounding box filters.
 # Other query params override the bookmark's. Pass "page" and/or "page_size" to
 # paginate the list, lists for a bookmark are always paginated.
-class IfcbBinViewSet(ModelAgreementMixin, viewsets.ViewSet):
+class IfcbBinViewSet(BookmarkFiltersMixin, ModelAgreementMixin, viewsets.ViewSet):
     # Bin pids are the lookup value
     lookup_value_regex = "[^/]+"
     # the list view returns every Bin, so default to a shorter range than the
@@ -909,34 +980,6 @@ class IfcbBinViewSet(ModelAgreementMixin, viewsets.ViewSet):
     default_date_range = relativedelta(months=1)
     # max number of images returned by get_species_images, same as v1
     images_limit = 30
-
-    # query params that select a page, not which Bins are returned
-    page_params = ("page", "page_size")
-
-    @cached_property
-    def bookmark(self):
-        # the MapBookmark for the bookmark param, None if it isn't set
-        bookmark_id = self.request.query_params.get("bookmark", None)
-        if not bookmark_id:
-            return None
-        try:
-            return MapBookmark.objects.get(pk=int(bookmark_id))
-        except (MapBookmark.DoesNotExist, ValueError):
-            raise NotFound(f"Bookmark not found: {bookmark_id}")
-
-    @cached_property
-    def query_params(self):
-        # the request's query params, added to the bookmark's if the bookmark
-        # param is set. Detail views ignore the bookmark.
-        if getattr(self, "action", None) != "list" or not self.bookmark:
-            return self.request.query_params
-        params = bookmark_query_params(self.bookmark)
-        params.update(
-            (key, value)
-            for key, value in self.request.query_params.items()
-            if key != "bookmark"
-        )
-        return params
 
     def is_paginated(self):
         return self.bookmark is not None or any(
@@ -946,12 +989,9 @@ class IfcbBinViewSet(ModelAgreementMixin, viewsets.ViewSet):
     def list_cache_key(self):
         # the full list is cached once for all its pages, using the query params
         # after the bookmark is applied
-        params = {
-            key: value
-            for key, value in self.query_params.items()
-            if key not in self.page_params
-        }
-        params_hash = hashlib.md5(json.dumps(params, sort_keys=True).encode()).hexdigest()
+        params_hash = hashlib.md5(
+            json.dumps(self.get_filters(), sort_keys=True).encode()
+        ).hexdigest()
         return f"{self.request.path}:{params_hash}:0"
 
     def get_datasets(self):
@@ -1066,11 +1106,7 @@ class IfcbBinViewSet(ModelAgreementMixin, viewsets.ViewSet):
         if self.bookmark:
             # the filters the bookmark set, after any query params overrides
             page["metadata"]["bookmark"] = self.bookmark.id
-            page["metadata"]["filters"] = {
-                key: value
-                for key, value in self.query_params.items()
-                if key not in self.page_params
-            }
+            page["metadata"]["filters"] = self.get_filters()
         page["count"] = paginator.page.paginator.count
         page["next"] = paginator.get_next_link()
         page["previous"] = paginator.get_previous_link()

@@ -578,6 +578,174 @@ class TestSpeciesScores:
         assert data["results"][0]["Source"]["binPid"] == "BIN1"
 
 
+    @pytest.fixture
+    def score_documents(self, fake_opensearch):
+        # 2 Bins with the same sampleTime for all their images, like real Bins:
+        # 130 + 120 images, 1 document per image per model. More than a page has
+        # the same sampleTime, so the sort needs the imagePid/modelId tiebreaker.
+        documents = [
+            {
+                "_id": f"{bin_pid}_{image:05}_{model}",
+                "_source": {"binPid": bin_pid, "imagePid": f"{bin_pid}_{image:05}", "modelId": model},
+                "sort": [sample_time, f"{bin_pid}_{image:05}", model],
+            }
+            for bin_pid, sample_time, images in (("BIN1", 1781309443000, 65), ("BIN2", 1781309731000, 60))
+            for image in range(1, images + 1)
+            for model in ("modelA", "modelB")
+        ]
+
+        def search(body):
+            # search_after on the sort values, like Opensearch. The cursor values
+            # are strings from the query params
+            descending = body["sort"][0]["sampleTime"]["order"] == "desc"
+            ordered = sorted(documents, key=lambda doc: doc["sort"], reverse=descending)
+            if "search_after" in body:
+                after = body["search_after"]
+                after = [int(after[0])] + after[1:]
+                ordered = [
+                    doc for doc in ordered
+                    if (doc["sort"] < after if descending else doc["sort"] > after)
+                ]
+            return {"hits": {"total": {"value": len(documents)}, "hits": copy.deepcopy(ordered[: body["size"]])}}
+
+        fake_opensearch.responses[SCORES_INDEX_NAME] = search
+        return documents
+
+    @staticmethod
+    def follow(api_client, link):
+        # get a next/previous link on the test client
+        path = "/" + link.split("/", 3)[3]
+        return api_client.get(path).json()
+
+    def test_pages_through_every_document(self, api_client, score_documents):
+        data = api_client.get("/api/v2/ifcb-species-scores/", {"page_size": 100}).json()
+        ids = []
+        pages = 0
+        while True:
+            pages += 1
+            ids.extend(result["Id"] for result in data["results"])
+            if not data["links"]["next"]:
+                break
+            data = self.follow(api_client, data["links"]["next"])
+            assert data["page"] == pages + 1
+            # the links keep the page size
+            assert data["pageSize"] == 100
+
+        # no documents skipped or repeated, even within a Bin
+        assert ids == [doc["_id"] for doc in score_documents]
+        assert pages == 3
+
+    def test_sort_is_unique(self, api_client, score_documents, fake_opensearch):
+        api_client.get("/api/v2/ifcb-species-scores/")
+        assert fake_opensearch.searches_for(SCORES_INDEX_NAME)[0]["body"]["sort"] == [
+            {"sampleTime": {"order": "asc"}},
+            {"imagePid": {"order": "asc"}},
+            {"modelId": {"order": "asc"}},
+        ]
+
+    def test_previous_link(self, api_client, score_documents):
+        page_1 = api_client.get("/api/v2/ifcb-species-scores/", {"page_size": 100}).json()
+        page_2 = self.follow(api_client, page_1["links"]["next"])
+        page_3 = self.follow(api_client, page_2["links"]["next"])
+
+        back_to_2 = self.follow(api_client, page_3["links"]["previous"])
+        assert back_to_2["page"] == 2
+        assert [r["Id"] for r in back_to_2["results"]] == [r["Id"] for r in page_2["results"]]
+        assert back_to_2["links"]["next"] == page_2["links"]["next"]
+
+        back_to_1 = self.follow(api_client, page_2["links"]["previous"])
+        assert [r["Id"] for r in back_to_1["results"]] == [r["Id"] for r in page_1["results"]]
+
+    def test_past_the_last_document(self, api_client, score_documents):
+        # the reported error: the page after the last Bin has no results
+        last = score_documents[-1]["sort"]
+        response = api_client.get(
+            "/api/v2/ifcb-species-scores/",
+            {"search_after": ",".join(str(value) for value in last), "page": 4},
+        )
+        assert response.status_code == 200
+        data = response.json()
+        assert data["results"] == []
+        assert data["links"] == {"next": None, "previous": None}
+
+    def test_default_page_size(self, api_client, score_documents, fake_opensearch):
+        data = api_client.get("/api/v2/ifcb-species-scores/").json()
+        assert data["pageSize"] == 1000
+        assert fake_opensearch.searches_for(SCORES_INDEX_NAME)[0]["body"]["size"] == 1000
+        # all 250 documents fit on the first page
+        assert len(data["results"]) == 250
+        assert data["links"]["next"] is None
+
+    def test_page_size(self, api_client, score_documents):
+        data = api_client.get("/api/v2/ifcb-species-scores/", {"page_size": 30}).json()
+        assert len(data["results"]) == 30
+        assert "page_size=30" in data["links"]["next"]
+
+    @pytest.mark.parametrize("page_size", ["0", "10001", "abc"])
+    def test_invalid_page_size(self, api_client, score_documents, page_size):
+        response = api_client.get("/api/v2/ifcb-species-scores/", {"page_size": page_size})
+        assert response.status_code == 400
+
+    @pytest.mark.parametrize("cursor", ["1781395157000", "1781395157000,,modelA", "a,b,c,d"])
+    def test_invalid_cursor(self, api_client, score_documents, cursor):
+        # ex: a timestamp only cursor from before the sort had a tiebreaker
+        response = api_client.get("/api/v2/ifcb-species-scores/", {"search_after": cursor, "page": 118})
+        assert response.status_code == 400
+
+    def test_bookmark(self, api_client, score_documents, fake_opensearch, target_species):
+        bookmark = MapBookmark.objects.create(
+            start_date=datetime.datetime(2026, 6, 1, tzinfo=datetime.UTC),
+            end_date=datetime.datetime(2026, 7, 31, tzinfo=datetime.UTC),
+            species=["Karenia"],
+            data_layers=["ifcb_bin_locations_layer"],
+            latitude=42.89,
+            longitude=-69.75,
+            zoom=6.7,
+            seasonal=True,
+            agreement="strict",
+            bbox_sw=[-70.5, 43.5],
+            bbox_ne=[-69.5, 44.5],
+        )
+        data = api_client.get(
+            "/api/v2/ifcb-species-scores/", {"bookmark": bookmark.pk, "page_size": 100}
+        ).json()
+
+        assert data["bookmark"] == bookmark.pk
+        # model agreement doesn't apply to the image records
+        assert data["filters"] == {
+            "startDate": "2026-06-01",
+            "endDate": "2026-07-31",
+            "seasonal": "true",
+            "excludeMonthRange": "false",
+            "species": "Karenia",
+            "bboxSw": "-70.5,43.5",
+            "bboxNe": "-69.5,44.5",
+        }
+        query = fake_opensearch.searches_for(SCORES_INDEX_NAME)[0]["body"]["query"]["bool"]
+        assert {"terms": {"species": ["Karenia"]}} in query["must"]
+        assert "should" in query["must"][0]["bool"]  # seasonal date ranges
+        assert query["filter"]["geo_bounding_box"]["point"] == {
+            "bottom_left": [-70.5, 43.5],
+            "top_right": [-69.5, 44.5],
+        }
+        # the next page keeps the bookmark
+        assert "bookmark=" in data["links"]["next"]
+        page_2 = self.follow(api_client, data["links"]["next"])
+        assert page_2["bookmark"] == bookmark.pk
+
+    def test_unknown_bookmark(self, api_client, score_documents):
+        assert api_client.get("/api/v2/ifcb-species-scores/", {"bookmark": 999}).status_code == 404
+
+    def test_search_error_status(self, api_client, fake_opensearch):
+        def fail(body):
+            raise RuntimeError("Opensearch is down")
+
+        fake_opensearch.responses[SCORES_INDEX_NAME] = fail
+        response = api_client.get("/api/v2/ifcb-species-scores/")
+        # an error status so HTTP clients see the failure
+        assert response.status_code == 502
+
+
 class TestBinLocations:
     url = "/api/v2/ifcb-bin-locations/"
 
