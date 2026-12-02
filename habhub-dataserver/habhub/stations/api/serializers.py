@@ -15,7 +15,7 @@ class StationSerializer(GeoFeatureModelSerializer):
             'id', 'station_name', 'state', 'station_location', 'geom', 'max_mean_values', 'hab_species', 'timeseries_data'
         ]
 
-    def get_max_mean_values(self, obj):
+    def get_max_mean_values(self, obj) -> list[dict]:
         max_mean_values = []
 
         if obj.station_max:
@@ -27,7 +27,7 @@ class StationSerializer(GeoFeatureModelSerializer):
             max_mean_values.append(data_dict)
         return max_mean_values
 
-    def get_datapoints(self, obj):
+    def get_datapoints(self, obj) -> list[dict] | None:
         # Check if user wants to exclude datapoints
         exclude_dataseries = self.context.get('exclude_dataseries')
         if exclude_dataseries:

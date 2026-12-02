@@ -87,6 +87,8 @@ THIRD_PARTY_APPS = [
     "colorfield",
     "rest_framework.authtoken",
     "crispy_bootstrap4",
+    "drf_spectacular",
+    "drf_spectacular_sidecar",  # Swagger UI/ReDoc files, served locally
 ]
 LOCAL_APPS = [
     "habhub.users.apps.UsersAppConfig",
@@ -289,9 +291,10 @@ REST_FRAMEWORK = {
         "djangorestframework_camel_case.parser.CamelCaseJSONParser",
         # Any other parsers
     ),
-    # When you enable API versioning, the request.version attribute will contain a string
-    # that corresponds to the version requested in the incoming client request.
-    "DEFAULT_VERSIONING_CLASS": "rest_framework.versioning.URLPathVersioning",
+    # No DRF versioning class: the API versions are separate URL prefixes
+    # (api/v1/, api/v2/) with their own views. URLPathVersioning was set before but
+    # unused (the URLs have no "version" kwarg, request.version was always None),
+    # and it hid every endpoint from the drf-spectacular API docs.
     "DEFAULT_AUTHENTICATION_CLASSES": (
         "rest_framework.authentication.SessionAuthentication",
         "rest_framework.authentication.TokenAuthentication",
@@ -302,6 +305,36 @@ REST_FRAMEWORK = {
         "rest_framework.throttling.UserRateThrottle",
     ],
     "DEFAULT_THROTTLE_RATES": {"anon": "100000/day", "user": "1000000/day"},
+    # OpenAPI schema for the API docs
+    "DEFAULT_SCHEMA_CLASS": "habhub.core.schema.HabhubAutoSchema",
+}
+
+# drf-spectacular OpenAPI schema and Swagger UI/ReDoc API docs
+# https://drf-spectacular.readthedocs.io/en/latest/settings.html
+SPECTACULAR_SETTINGS = {
+    "TITLE": "HABhub API",
+    "DESCRIPTION": (
+        "Harmful algal bloom data from HABhub. v1 endpoints read the HABhub "
+        "database, v2 endpoints read the IFCB image classifier results in AWS "
+        "Opensearch. Responses use camelCase keys."
+    ),
+    "VERSION": "2",
+    # the schema endpoint doesn't need to document itself
+    "SERVE_INCLUDE_SCHEMA": False,
+    "SWAGGER_UI_DIST": "SIDECAR",
+    "SWAGGER_UI_FAVICON_HREF": "SIDECAR",
+    "REDOC_DIST": "SIDECAR",
+    # the CamelCaseJSONRenderer changes the response keys
+    "POSTPROCESSING_HOOKS": [
+        "drf_spectacular.hooks.postprocess_schema_enums",
+        "drf_spectacular.contrib.djangorestframework_camel_case.camelize_serializer_fields",
+    ],
+    # operation IDs include the version, ex: v2_ifcb_bins_list. The docs are
+    # grouped by version and resource by habhub.core.schema.HabhubAutoSchema
+    "SCHEMA_PATH_PREFIX": r"/api/",
+    "SORT_OPERATIONS": False,
+    # keep the parameters in the order they are documented, most used first
+    "SORT_OPERATION_PARAMETERS": False,
 }
 
 # django-cors-headers settings

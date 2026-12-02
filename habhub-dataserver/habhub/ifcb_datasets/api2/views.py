@@ -22,6 +22,13 @@ from rest_framework.response import Response
 from rest_framework_gis.fields import GeometryField
 from .mixins import ScoresFiltersMixin
 from .paginators import BinsPagination
+from .schema import (
+    BIN_LOCATIONS_SCHEMA,
+    BINS_SCHEMA,
+    FIXED_METRICS_SCHEMA,
+    SPATIAL_GRID_SCHEMA,
+    SPECIES_SCORES_SCHEMA,
+)
 from ..models import Dataset
 from ..api.cache_utils import create_cache_key
 from ..opensearch import (
@@ -155,6 +162,7 @@ class BookmarkFiltersMixin:
 
 # API view to return base species score resutls from AWS Opensearch. Takes the
 # BookmarkFiltersMixin "bookmark" param.
+@SPECIES_SCORES_SCHEMA
 class SpeciesScoresIndexViewSet(BookmarkFiltersMixin, ScoresFiltersMixin, viewsets.ViewSet):
     # Pages through the image score documents with Opensearch search_after.
     # The sort needs a unique key so a page can end in the middle of a Bin: Bins
@@ -274,6 +282,7 @@ class SpeciesScoresIndexViewSet(BookmarkFiltersMixin, ScoresFiltersMixin, viewse
 
 
 # API view to return species scorer resutls from AWS Opensearch
+@FIXED_METRICS_SCHEMA
 class IfcbFixedMetricsViewSet(ScoresFiltersMixin, viewsets.ViewSet):
     def list(self, request):
         os_client = connect_opensearch()
@@ -699,6 +708,7 @@ class ModelAgreementMixin(ScoresFiltersMixin):
 # Matches the response format of the v1 "ifcb-spatial-grid" endpoint, with the model
 # agreement options from ModelAgreementMixin. The list view aggregates the Bins into
 # grid squares in Opensearch, the detail view gets each Bin in the grid square.
+@SPATIAL_GRID_SCHEMA
 class IfcbSpatialGridViewSet(ModelAgreementMixin, viewsets.ViewSet):
     default_grid_level = 0.5
 
@@ -972,6 +982,7 @@ DEFAULT_DASHBOARD_URL = "https://habon-ifcb.whoi.edu"
 # bounding box filters.
 # Other query params override the bookmark's. Pass "page" and/or "page_size" to
 # paginate the list, lists for a bookmark are always paginated.
+@BINS_SCHEMA
 class IfcbBinViewSet(BookmarkFiltersMixin, ModelAgreementMixin, viewsets.ViewSet):
     # Bin pids are the lookup value
     lookup_value_regex = "[^/]+"
@@ -1210,6 +1221,7 @@ class IfcbBinViewSet(BookmarkFiltersMixin, ModelAgreementMixin, viewsets.ViewSet
 # with the number of Bins and their date range. Bins are grouped in Opensearch by a
 # geotile grid fine enough (~7 cm) that only Bins at the same location are combined, so
 # fixed stations are one point and ship tracks a point for each Bin.
+@BIN_LOCATIONS_SCHEMA
 class IfcbBinLocationsViewSet(ModelAgreementMixin, viewsets.ViewSet):
     # geotile_grid precision, 29 is the max (~7 cm tiles)
     tile_precision = 29

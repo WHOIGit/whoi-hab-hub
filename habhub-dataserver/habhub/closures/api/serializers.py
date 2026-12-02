@@ -37,7 +37,7 @@ class ShellfishAreaDetailSerializer(ShellfishAreaListSerializer):
     class Meta(ShellfishAreaListSerializer.Meta):
         fields = ShellfishAreaListSerializer.Meta.fields + ['closures',]
 
-    def get_closures(self, obj):
+    def get_closures(self, obj) -> list[dict] | None:
         if obj.closure_notices.exists():
             closures_qs = obj.closure_notices.all()
         else:

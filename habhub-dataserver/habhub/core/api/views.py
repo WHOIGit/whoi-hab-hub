@@ -2,6 +2,8 @@ import datetime
 from urllib.parse import unquote
 from rest_framework import viewsets
 from drf_multiple_model.viewsets import ObjectMultipleModelAPIViewSet
+from drf_spectacular.types import OpenApiTypes
+from drf_spectacular.utils import OpenApiParameter, extend_schema, extend_schema_view
 from django_filters import rest_framework as filters
 from django.db import models
 from django.db.models import Count
@@ -44,6 +46,24 @@ class MapBookmarkViewSet(viewsets.ModelViewSet):
     queryset = MapBookmark.objects.all()
 
 
+@extend_schema_view(
+    list=extend_schema(
+        operation_id="v1_data_density_list",
+        summary="Data density by month",
+        description="The amount of data per month for each data layer, for the map's date slider.",
+        parameters=[
+            OpenApiParameter(
+                "data_layers", OpenApiTypes.STR, OpenApiParameter.QUERY,
+                description="Comma separated DataLayer layer IDs (see /api/v1/core/data-layers/).",
+            ),
+            OpenApiParameter(
+                "limit_start_date", OpenApiTypes.DATE, OpenApiParameter.QUERY,
+                description="Only count data on or after this date (yyyy-mm-dd).",
+            ),
+        ],
+        responses={200: OpenApiTypes.OBJECT},
+    )
+)
 class DataDensityAPIView(ObjectMultipleModelAPIViewSet):
     def get_querylist(self):
         data_layers = self.request.query_params.get("data_layers", None)

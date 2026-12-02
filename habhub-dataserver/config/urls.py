@@ -4,6 +4,11 @@ from django.conf.urls.static import static
 from django.contrib.gis import admin
 from django.views.generic import TemplateView
 from django.views import defaults as default_views
+from drf_spectacular.views import (
+    SpectacularAPIView,
+    SpectacularRedocView,
+    SpectacularSwaggerView,
+)
 
 from config.admin import HabHubAdminSite
 from habhub.core.views import health_check
@@ -56,6 +61,18 @@ urlpatterns = [
     path("api/v1/", include("habhub.core.api.urls", namespace="api_v1")),
     # Opensearch API
     path("api/v2/", include("habhub.core.api2.urls", namespace="api_v2")),
+    # API docs: OpenAPI schema, Swagger UI and ReDoc
+    path("api/schema/", SpectacularAPIView.as_view(), name="api-schema"),
+    path(
+        "api/docs/",
+        SpectacularSwaggerView.as_view(url_name="api-schema"),
+        name="api-docs",
+    ),
+    path(
+        "api/redoc/",
+        SpectacularRedocView.as_view(url_name="api-schema"),
+        name="api-redoc",
+    ),
     # Summernote WYSIWYG
     path("summernote/", include("django_summernote.urls")),
 ] + static(settings.MEDIA_URL, document_root=settings.MEDIA_ROOT)

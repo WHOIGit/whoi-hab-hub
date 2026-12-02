@@ -1,3 +1,4 @@
+import datetime
 from django.db.models.expressions import ExpressionWrapper
 from django.core.cache import cache
 from statistics import mean
@@ -73,19 +74,19 @@ class AutoclassScoreSerializer(serializers.ModelSerializer):
             "point",
         ]
 
-    def get_os_id(self, obj):
+    def get_os_id(self, obj) -> str:
         return f"{obj.pid}_{obj.species.species_id}"
 
-    def get_bin_pid(self, obj):
+    def get_bin_pid(self, obj) -> str:
         return obj.bin.pid
 
-    def get_species(self, obj):
+    def get_species(self, obj) -> str:
         return obj.species.species_id
 
-    def get_sample_time(self, obj):
+    def get_sample_time(self, obj) -> datetime.datetime:
         return obj.bin.sample_time
 
-    def get_point(self, obj):
+    def get_point(self, obj) -> list[float]:
         return [obj.bin.geom.coords[0], obj.bin.geom.coords[1]]
 
 
@@ -104,7 +105,7 @@ class DatasetListSerializer(GeoFeatureModelSerializer):
             "max_mean_values",
         ]
 
-    def get_max_mean_values(self, obj):
+    def get_max_mean_values(self, obj) -> list[dict]:
         request = self.context.get("request")
         # get_max_mean_values() is an expensive per-bin Python aggregation, so cache
         # it per dataset/query-params. Invalidated per-dataset by clear_dataset_summary_cache()
@@ -141,7 +142,7 @@ class DatasetDetailSerializer(DatasetListSerializer):
                 if exclude_dataseries:
                     self.fields.pop("timeseries_data")
 
-    def get_datapoints(self, obj):
+    def get_datapoints(self, obj) -> list[dict]:
         concentration_timeseries = []
         metrics = obj.get_data_layer_metrics()
         # set up data structure to store results
