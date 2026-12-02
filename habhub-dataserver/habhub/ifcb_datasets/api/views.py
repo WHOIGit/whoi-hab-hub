@@ -24,9 +24,7 @@ from .serializers import (
 )
 from .mixins import DatasetFiltersMixin, BinFiltersMixin
 from .cache_utils import create_cache_key
-from drf_spectacular.types import OpenApiTypes
-from drf_spectacular.utils import OpenApiParameter, extend_schema, extend_schema_view
-from habhub.ifcb_datasets.api2.schema import date_params, json_response
+from drf_spectacular.utils import extend_schema
 
 
 # CACHE_TTL = env("CACHE_TTL", default=60 * 60)
@@ -57,6 +55,7 @@ class BinMetadataViewSet(viewsets.ReadOnlyModelViewSet):
     pagination_class = StandardResultsSetPagination
 
 
+@extend_schema(exclude=True)
 class BinViewSet(BinFiltersMixin, viewsets.ReadOnlyModelViewSet):
     serializer_class = BinSerializer
     lookup_field = "pid"
@@ -106,6 +105,9 @@ class BinViewSet(BinFiltersMixin, viewsets.ReadOnlyModelViewSet):
         return Response(status=status.HTTP_200_OK, data=bin_images_json)
 
 
+# v1 IFCB endpoints that have a v2 replacement are left out of the API docs.
+# They still work for existing clients until v1 is removed.
+@extend_schema(exclude=True)
 class DatasetViewSet(DatasetFiltersMixin, viewsets.ReadOnlyModelViewSet):
     serializer_class = DatasetListSerializer
     detail_serializer_class = DatasetDetailSerializer
@@ -131,53 +133,9 @@ class DatasetViewSet(DatasetFiltersMixin, viewsets.ReadOnlyModelViewSet):
         return super(DatasetViewSet, self).get_serializer_class()
 
 
-V1_GRID_PARAMS = [
-    *date_params(),
-    OpenApiParameter(
-        "grid_level", OpenApiTypes.FLOAT, OpenApiParameter.QUERY,
-        description="Grid square size in degrees, ex: 0.5 or 1.",
-    ),
-    OpenApiParameter(
-        "smoothing_factor", OpenApiTypes.INT, OpenApiParameter.QUERY,
-        description="Only use every nth Bin, to speed up long date ranges. Default: 1 (all Bins).",
-    ),
-    OpenApiParameter(
-        "bbox_sw", OpenApiTypes.STR, OpenApiParameter.QUERY,
-        description="South-west corner of a bounding box as longitude,latitude. Use with bbox_ne.",
-    ),
-    OpenApiParameter(
-        "bbox_ne", OpenApiTypes.STR, OpenApiParameter.QUERY,
-        description="North-east corner of the bounding box as longitude,latitude.",
-    ),
-]
-
-
-@extend_schema_view(
-    list=extend_schema(
-        operation_id="v1_ifcb_spatial_grid_list",
-        summary="Species cell concentrations on a map grid",
-        description=(
-            "IFCB Bins from the HABhub database grouped into grid squares, with the max "
-            "and mean cell concentration of each TargetSpecies. Uses the "
-            "HABLAB_20240110_Tripos1 model results. See /api/v2/ifcb-spatial-grid/ for "
-            "the model agreement version."
-        ),
-        parameters=V1_GRID_PARAMS,
-        responses={200: json_response("GeoJSON FeatureCollection, one Feature per grid square.")},
-    ),
-    retrieve=extend_schema(
-        operation_id="v1_ifcb_spatial_grid_retrieve",
-        summary="Time series for one grid square",
-        parameters=[
-            OpenApiParameter(
-                "id", OpenApiTypes.STR, OpenApiParameter.PATH,
-                description="Grid square geohash from the grid list.",
-            ),
-            *V1_GRID_PARAMS,
-        ],
-        responses={200: json_response("GeoJSON Feature with the square's time series.")},
-    ),
-)
+# v1 IFCB endpoints that have a v2 replacement are left out of the API docs.
+# They still work for existing clients until v1 is removed.
+@extend_schema(exclude=True)
 class BinSpatialGridViewSet(BinFiltersMixin, viewsets.ViewSet):
     def list(self, request):
         cache_key = create_cache_key(request)

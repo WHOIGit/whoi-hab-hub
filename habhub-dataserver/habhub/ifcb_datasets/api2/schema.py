@@ -195,30 +195,9 @@ SPECIES_SCORES_SCHEMA = extend_schema_view(
 )
 
 
-FIXED_METRICS_SCHEMA = extend_schema_view(
-    list=extend_schema(
-        operation_id="v2_ifcb_fixed_metrics_list",
-        summary="Species time series for a fixed IFCB dataset",
-        description="Cell concentration time series for one IFCB Dashboard dataset, from the image scores.",
-        parameters=[
-            OpenApiParameter(
-                "dataset_id", OpenApiTypes.STR, QUERY, required=True,
-                description="IFCB Dashboard dataset ID of a HABhub Dataset, ex: harpswell.",
-            ),
-            OpenApiParameter(
-                "species", OpenApiTypes.STR, QUERY, required=True,
-                description="Comma separated TargetSpecies IDs.",
-            ),
-            *date_params(),
-            MODEL_ID,
-        ],
-        responses={
-            200: json_response("The dataset's species time series."),
-            400: OpenApiResponse(OpenApiTypes.OBJECT, description="Missing dataset_id or species."),
-            404: OpenApiResponse(OpenApiTypes.OBJECT, description="Dataset not found."),
-        },
-    )
-)
+# Hidden from the API docs: its counts include every model's records with no
+# score threshold or model agreement, so they don't match the other v2 endpoints.
+FIXED_METRICS_SCHEMA = extend_schema(exclude=True)
 
 
 GRID_FILTERS = [

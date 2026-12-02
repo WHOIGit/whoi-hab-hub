@@ -26,9 +26,7 @@ def test_every_endpoint_is_documented(schema):
     for path in (
         "/api/v1/core/map-bookmarks/",
         "/api/v1/core/data-density/",
-        "/api/v1/ifcb-spatial-grid/",
         "/api/v2/ifcb-species-scores/",
-        "/api/v2/ifcb-fixed-metrics/",
         "/api/v2/ifcb-spatial-grid/",
         "/api/v2/ifcb-spatial-grid/{id}/",
         "/api/v2/ifcb-bins/",
@@ -37,6 +35,17 @@ def test_every_endpoint_is_documented(schema):
         "/api/v2/ifcb-bin-locations/",
     ):
         assert path in paths, path
+
+
+def test_replaced_v1_endpoints_are_hidden(schema):
+    paths = schema["paths"]
+    for prefix in (
+        "/api/v1/ifcb-datasets/",
+        "/api/v1/ifcb-spatial-grid/",
+        "/api/v1/ifcb-bins/",
+        "/api/v2/ifcb-fixed-metrics/",
+    ):
+        assert not [path for path in paths if path.startswith(prefix)], prefix
 
 
 def test_v2_params_and_tags(schema):
