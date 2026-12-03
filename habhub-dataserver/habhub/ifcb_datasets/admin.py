@@ -35,3 +35,27 @@ class AutoclassScoreAdmin(admin.ModelAdmin):
 admin.site.register(Dataset, DatasetAdmin)
 admin.site.register(Bin, BinAdmin)
 admin.site.register(AutoclassScore, AutoclassScoreAdmin)
+
+
+@admin.register(EcotaxaProject)
+class EcotaxaProjectAdmin(admin.ModelAdmin):
+    list_display = ("project_id", "title", "active", "last_synced", "annotation_count", "skipped_count")
+    readonly_fields = ("title", "last_synced", "annotation_count", "skipped_count", "last_error")
+    actions = ["sync_now"]
+
+    @admin.action(description="Sync the annotations now")
+    def sync_now(self, request, queryset):
+        from .tasks import sync_ecotaxa_annotations
+
+        for project in queryset:
+            sync_ecotaxa_annotations.delay(project.project_id)
+        self.message_user(request, f"Started syncing {queryset.count()} project(s)")
+
+
+@admin.register(EcotaxaTaxon)
+class EcotaxaTaxonAdmin(admin.ModelAdmin):
+    search_fields = ["name", "display_name", "taxon_id"]
+    list_display = ("display_name", "taxon_id", "target_species")
+    list_editable = ("target_species",)
+    list_filter = ("target_species",)
+    readonly_fields = ("lineage", "id_lineage")

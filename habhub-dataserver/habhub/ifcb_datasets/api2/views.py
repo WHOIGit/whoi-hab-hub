@@ -32,6 +32,8 @@ from .schema import (
 from ..models import Dataset
 from ..api.cache_utils import create_cache_key
 from ..opensearch import (
+    ANNOTATIONS_INDEX_NAME,
+    ANNOTATION_STATUSES,
     IMAGE_MIN_SCORE,
     SUMMARY_INDEX_NAME,
     BIN_RESULT_SCRIPT,
@@ -973,6 +975,81 @@ class IfcbSpatialGridViewSet(ModelAgreementMixin, viewsets.ViewSet):
 DEFAULT_DASHBOARD_URL = "https://habon-ifcb.whoi.edu"
 
 
+# EcoTaxa annotations of the Bin's images from the "ecotaxa-annotations" index.
+# The "annotation_status" param filters them: validated, dubious or both (default).
+class AnnotationsMixin:
+    # a Bin has a few thousand images at most
+    annotations_limit = 10000
+
+    def get_annotation_statuses(self):
+        param = self.request.query_params.get("annotation_status")
+        if not param:
+            return list(ANNOTATION_STATUSES)
+        statuses = [status.strip() for status in param.split(",") if status.strip()]
+        unknown = [status for status in statuses if status not in ANNOTATION_STATUSES]
+        if unknown or not statuses:
+            raise ValidationError(
+                {"annotation_status": f"Use {' or '.join(ANNOTATION_STATUSES)}, comma separated"}
+            )
+        return statuses
+
+    def fetch_annotations(self, bin_pid, image_pids=None, species=None):
+        """The annotations of a Bin's images, ordered by image number."""
+        filters = [
+            {"term": {"binPid": bin_pid}},
+            {"terms": {"status": self.get_annotation_statuses()}},
+        ]
+        if image_pids is not None:
+            filters.append({"terms": {"imagePid": list(image_pids)}})
+        if species:
+            filters.append({"term": {"species": species}})
+        response = connect_opensearch().search(
+            index=ANNOTATIONS_INDEX_NAME,
+            body={
+                "size": self.annotations_limit,
+                "query": {"bool": {"filter": filters}},
+                "sort": [{"imageNumber": "asc"}, {"projectId": "asc"}],
+            },
+            # no annotations until the index is created by the first sync
+            ignore_unavailable=True,
+            request_timeout=30,
+        )
+        return [self.format_annotation(hit["_source"]) for hit in response["hits"]["hits"]]
+
+    def format_annotation(self, source):
+        return OrderedDict(
+            image_pid=source["imagePid"],
+            dataset_id=source.get("datasetId"),
+            status=source["status"],
+            species=source.get("species"),
+            taxon_id=source.get("taxonId"),
+            taxon_name=source.get("taxonName"),
+            taxon_lineage=source.get("taxonLineage", []),
+            annotated_at=source.get("annotatedAt"),
+            ecotaxa_project_id=source.get("projectId"),
+            ecotaxa_object_id=source.get("objectId"),
+        )
+
+    def try_fetch_annotations(self, *args, **kwargs):
+        # the annotations are extra information, return None instead of failing
+        # the Bin's response if they can't be fetched
+        try:
+            return self.fetch_annotations(*args, **kwargs)
+        except ValidationError:
+            raise
+        except Exception as err:
+            print("Annotations error", err)
+            return None
+
+    @staticmethod
+    def count_annotations(annotations, species=None):
+        counts = OrderedDict((status, 0) for status in ANNOTATION_STATUSES)
+        for annotation in annotations:
+            if species is None or annotation["species"] == species:
+                counts[annotation["status"]] += 1
+        return counts
+
+
 # API view to return IFCB Bin metadata and species results from AWS Opensearch, like
 # the v1 "ifcb-bins" endpoint, with the model agreement options from
 # ModelAgreementMixin. The detail view also returns the images that count for each
@@ -983,7 +1060,7 @@ DEFAULT_DASHBOARD_URL = "https://habon-ifcb.whoi.edu"
 # Other query params override the bookmark's. Pass "page" and/or "page_size" to
 # paginate the list, lists for a bookmark are always paginated.
 @BINS_SCHEMA
-class IfcbBinViewSet(BookmarkFiltersMixin, ModelAgreementMixin, viewsets.ViewSet):
+class IfcbBinViewSet(BookmarkFiltersMixin, ModelAgreementMixin, AnnotationsMixin, viewsets.ViewSet):
     # Bin pids are the lookup value
     lookup_value_regex = "[^/]+"
     # the list view returns every Bin, so default to a shorter range than the
@@ -1126,6 +1203,7 @@ class IfcbBinViewSet(BookmarkFiltersMixin, ModelAgreementMixin, viewsets.ViewSet
 
     def retrieve(self, request, pk=None):
         # one Bin by pid, with the images for each species
+        self.get_annotation_statuses()
         cache_key = create_cache_key(request, pk)
         cached_data = cache.get(cache_key)
         if cached_data:
@@ -1144,6 +1222,18 @@ class IfcbBinViewSet(BookmarkFiltersMixin, ModelAgreementMixin, viewsets.ViewSet
         feature = self.build_feature(bin_data, options, self.get_datasets(), images)
         feature["properties"]["agreement"] = options["agreement"]
         feature["properties"]["score_thresholds"] = self.format_score_thresholds(options)
+        # number of EcoTaxa annotations of the Bin's images, for each species and in
+        # total (including categories that aren't a TargetSpecies). None if the
+        # annotations couldn't be fetched
+        annotations = self.try_fetch_annotations(pk)
+        for species_data in feature["properties"]["cell_concentration_data"]:
+            species_data["annotations"] = (
+                None if annotations is None
+                else self.count_annotations(annotations, species_data["species"])
+            )
+        feature["properties"]["annotations"] = (
+            None if annotations is None else self.count_annotations(annotations)
+        )
 
         cache.set(cache_key, feature, self.cache_timeout)
         return Response(feature)
@@ -1162,6 +1252,7 @@ class IfcbBinViewSet(BookmarkFiltersMixin, ModelAgreementMixin, viewsets.ViewSet
                 status=status.HTTP_400_BAD_REQUEST,
             )
 
+        self.get_annotation_statuses()
         cache_key = create_cache_key(request, pk)
         cached_data = cache.get(cache_key)
         if cached_data:
@@ -1204,6 +1295,11 @@ class IfcbBinViewSet(BookmarkFiltersMixin, ModelAgreementMixin, viewsets.ViewSet
                 f"{dashboard_url}/{bin_data['datasetId']}/{image_pid}.png"
                 for image_pid in images[: self.images_limit]
             ],
+            # EcoTaxa annotations of the returned images, in the same order. Images
+            # without an annotation are left out, None if they couldn't be fetched
+            "annotations": self.try_fetch_annotations(
+                bin_data["binPid"], image_pids=images[: self.images_limit]
+            ),
             # number of images that count, the same as image_count in the detail view
             "image_total": len(images),
             "agreement": options["agreement"],
@@ -1212,8 +1308,57 @@ class IfcbBinViewSet(BookmarkFiltersMixin, ModelAgreementMixin, viewsets.ViewSet
             "models_required": bin_data["modelsRequired"],
         }
 
+        if bin_images["annotations"]:
+            order = {image_pid: index for index, image_pid in enumerate(images)}
+            bin_images["annotations"].sort(key=lambda annotation: order.get(annotation["image_pid"], 0))
+
         cache.set(cache_key, bin_images, self.cache_timeout)
         return Response(bin_images)
+
+    @action(detail=True, methods=["get"])
+    def get_annotations(self, request, pk=None):
+        # every EcoTaxa annotation of the Bin's images, with links to the images.
+        # Optional "species" (TargetSpecies ID) and "annotation_status" filters
+        species = request.query_params.get("species") or None
+        if species and not TargetSpecies.objects.filter(species_id=species).exists():
+            return Response(
+                {"statusCode": 400, "body": f"Unknown species: {species}"},
+                status=status.HTTP_400_BAD_REQUEST,
+            )
+        self.get_annotation_statuses()
+
+        cache_key = create_cache_key(request, pk)
+        cached_data = cache.get(cache_key)
+        if cached_data:
+            print("CACHE HIT")
+            return Response(cached_data)
+
+        try:
+            annotations = self.fetch_annotations(pk, species=species)
+        except ValidationError:
+            raise
+        except Exception as err:
+            return self.error_response(err)
+
+        # the HABhub dataset of the Bin, None if the Bin isn't in HABhub
+        dataset_id = annotations[0]["dataset_id"] if annotations else None
+        dashboard_url = DEFAULT_DASHBOARD_URL
+        dataset = self.get_datasets().get(dataset_id)
+        if dataset:
+            dashboard_url = dataset.dashboard_public_url or dataset.dashboard_base_url
+        for annotation in annotations:
+            annotation["image"] = (
+                f"{dashboard_url}/{dataset_id}/{annotation['image_pid']}.png" if dataset_id else None
+            )
+
+        data = {
+            "bin": {"pid": pk, "dataset_id": dataset_id, "dataset_link": dashboard_url},
+            "statuses": self.get_annotation_statuses(),
+            "counts": self.count_annotations(annotations),
+            "annotations": annotations,
+        }
+        cache.set(cache_key, data, self.cache_timeout)
+        return Response(data)
 
 
 # Lightweight API view for showing where Bins were sampled on a map. Returns one GeoJSON

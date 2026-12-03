@@ -309,6 +309,27 @@ BIN_FEATURE_EXAMPLE = {
     },
 }
 
+ANNOTATION_STATUS = OpenApiParameter(
+    "annotation_status", OpenApiTypes.STR, QUERY,
+    description=(
+        "EcoTaxa annotation status: validated, dubious or both comma separated. "
+        "Default: validated,dubious."
+    ),
+)
+ANNOTATION_EXAMPLE = {
+    "imagePid": "D20241120T164038_IFCB193_05063",
+    "datasetId": "azmp",
+    "status": "validated",
+    "species": "Karenia",
+    "taxonId": 31576,
+    "taxonName": "Karenia mikimotoi<Karenia",
+    "taxonLineage": ["Karenia mikimotoi", "Karenia", "Kareniaceae"],
+    "annotatedAt": "2026-02-12T00:00:00",
+    "ecotaxaProjectId": 20740,
+    "ecotaxaObjectId": 2074000150009,
+}
+
+
 BINS_SCHEMA = extend_schema_view(
     list=extend_schema(
         operation_id="v2_ifcb_bins_list",
@@ -345,11 +366,12 @@ BINS_SCHEMA = extend_schema_view(
         summary="One IFCB Bin",
         description=(
             "One Bin with each species' results and the image IDs that count, most "
-            "certain first. Date filters don't apply."
+            "certain first. Date filters don't apply. properties.annotations and each "
+            "species' annotations count the Bin's EcoTaxa annotations by status."
         ),
         parameters=[
             OpenApiParameter("id", OpenApiTypes.STR, PATH, description="Bin pid, ex: D20261201T163001_IFCB125."),
-            SPECIES, AGREEMENT, SCORE_GTE, MODEL_ID,
+            SPECIES, AGREEMENT, SCORE_GTE, MODEL_ID, ANNOTATION_STATUS,
         ],
         responses={
             200: json_response(
@@ -363,19 +385,61 @@ BINS_SCHEMA = extend_schema_view(
     get_species_images=extend_schema(
         operation_id="v2_ifcb_bins_species_images",
         summary="Image links for one species in a Bin",
-        description="Links to the images of one species that count in the Bin, same format as v1.",
+        description=(
+            "Links to the images of one species that count in the Bin, same format as v1. "
+            "annotations has the EcoTaxa annotations of the returned images."
+        ),
         parameters=[
             OpenApiParameter("id", OpenApiTypes.STR, PATH, description="Bin pid."),
             OpenApiParameter(
                 "species", OpenApiTypes.STR, QUERY, required=True,
                 description="TargetSpecies ID or display name.",
             ),
-            AGREEMENT, SCORE_GTE, MODEL_ID,
+            AGREEMENT, SCORE_GTE, MODEL_ID, ANNOTATION_STATUS,
         ],
         responses={
             200: json_response("The Bin and its image links."),
             400: OpenApiResponse(OpenApiTypes.OBJECT, description="Unknown species."),
             404: OpenApiResponse(OpenApiTypes.OBJECT, description="Bin not found."),
+        },
+    ),
+    get_annotations=extend_schema(
+        operation_id="v2_ifcb_bins_annotations",
+        summary="EcoTaxa annotations of a Bin's images",
+        description=(
+            "Every human annotation of the Bin's images from the synced EcoTaxa projects, "
+            "ordered by image number, with a link to each image. species is the HABhub "
+            "TargetSpecies the EcoTaxa category counts as, null for other categories."
+        ),
+        parameters=[
+            OpenApiParameter("id", OpenApiTypes.STR, PATH, description="Bin pid."),
+            OpenApiParameter(
+                "species", OpenApiTypes.STR, QUERY,
+                description="Only annotations of this TargetSpecies ID.",
+            ),
+            ANNOTATION_STATUS,
+        ],
+        responses={
+            200: json_response(
+                "The Bin, the number of annotations by status and the annotations.",
+                {
+                    "bin": {
+                        "pid": "D20241120T164038_IFCB193",
+                        "datasetId": "azmp",
+                        "datasetLink": "https://habon-ifcb.whoi.edu",
+                    },
+                    "statuses": ["validated", "dubious"],
+                    "counts": {"validated": 1, "dubious": 0},
+                    "annotations": [
+                        dict(
+                            ANNOTATION_EXAMPLE,
+                            image="https://habon-ifcb.whoi.edu/azmp/D20241120T164038_IFCB193_05063.png",
+                        )
+                    ],
+                },
+            ),
+            400: OpenApiResponse(OpenApiTypes.OBJECT, description="Unknown species or annotation_status."),
+            502: ERROR_RESPONSES[502],
         },
     ),
 )

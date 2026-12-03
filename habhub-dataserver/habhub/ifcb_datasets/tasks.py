@@ -93,3 +93,11 @@ def recalculate_metrics(self, species_id=None):
         for id in bins.values_list("dataset_id", flat=True).distinct():
             clear_dataset_summary_cache(id)
         clear_spatial_grid_cache()
+
+
+@shared_task(time_limit=3600, soft_time_limit=3500)
+def sync_ecotaxa_annotations(project_id=None):
+    # copy the EcoTaxa annotations to the "ecotaxa-annotations" Opensearch index
+    from .ecotaxa import sync_projects
+
+    return sync_projects(project_id)

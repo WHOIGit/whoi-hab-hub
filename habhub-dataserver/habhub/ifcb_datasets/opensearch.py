@@ -67,6 +67,42 @@ SUMMARY_INDEX_BODY = {
     },
 }
 
+# Human annotations of IFCB images from EcoTaxa projects, written by the
+# sync_ecotaxa_annotations task (habhub/ifcb_datasets/ecotaxa.py).
+# One document per EcoTaxa object (_id = projectId_objectId). The EcoTaxa object
+# orig_id is the IFCB image pid, so the annotations join the other indexes on
+# imagePid/binPid. Only validated and dubious objects are stored, "status" says which.
+# "species" is the TargetSpecies the EcoTaxa category is mapped to (EcotaxaTaxon in
+# the HABhub admin), null for categories that aren't a TargetSpecies.
+ANNOTATIONS_INDEX_NAME = "ecotaxa-annotations"
+ANNOTATION_VALIDATED = "validated"
+ANNOTATION_DUBIOUS = "dubious"
+ANNOTATION_STATUSES = (ANNOTATION_VALIDATED, ANNOTATION_DUBIOUS)
+ANNOTATIONS_INDEX_BODY = {
+    "settings": {"number_of_shards": 1, "number_of_replicas": 1},
+    "mappings": {
+        "dynamic": "strict",
+        "properties": {
+            "imagePid": {"type": "keyword"},
+            "binPid": {"type": "keyword"},
+            "imageNumber": {"type": "integer"},
+            "datasetId": {"type": "keyword"},
+            "sampleTime": {"type": "date"},
+            "point": {"type": "geo_point"},
+            "status": {"type": "keyword"},
+            "species": {"type": "keyword"},
+            "taxonId": {"type": "integer"},
+            "taxonName": {"type": "keyword"},
+            "taxonLineage": {"type": "keyword"},
+            "annotatedAt": {"type": "date"},
+            "projectId": {"type": "integer"},
+            "objectId": {"type": "long"},
+            "syncedAt": {"type": "date"},
+        },
+    },
+}
+
+
 def create_index(os_client, index_name, index_body):
     if not os_client.indices.exists(index=index_name):
         # ignore error if the index was just created by the ingest Lambda
@@ -83,6 +119,10 @@ def create_summary_index(os_client):
         index=SUMMARY_INDEX_NAME,
         body={"index.mapping.total_fields.limit": SUMMARY_FIELDS_LIMIT},
     )
+
+
+def create_annotations_index(os_client):
+    create_index(os_client, ANNOTATIONS_INDEX_NAME, ANNOTATIONS_INDEX_BODY)
 
 
 def build_histogram_fields(species_scores):

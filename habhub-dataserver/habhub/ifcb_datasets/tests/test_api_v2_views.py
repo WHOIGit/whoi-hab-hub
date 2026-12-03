@@ -6,7 +6,7 @@ from django.utils import timezone
 
 from habhub.core.models import MapBookmark
 
-from habhub.ifcb_datasets.opensearch import SCORES_INDEX_NAME, SUMMARY_INDEX_NAME
+from habhub.ifcb_datasets.opensearch import ANNOTATIONS_INDEX_NAME, SCORES_INDEX_NAME, SUMMARY_INDEX_NAME
 
 
 def script_field_params(search):
@@ -514,6 +514,129 @@ class TestBins:
         response = api_client.get("/api/v2/ifcb-bins/BIN1/get_species_images/", {"species": "Unknown"})
 
         assert response.status_code == 400
+
+
+    @pytest.fixture
+    def annotations(self, bin_responses):
+        def annotation(image_number, status, species, taxon_name, object_id):
+            return {
+                "imagePid": f"BIN1_{image_number:05}",
+                "binPid": "BIN1",
+                "imageNumber": image_number,
+                "datasetId": "harpswell",
+                "status": status,
+                "species": species,
+                "taxonId": 100 + object_id,
+                "taxonName": taxon_name,
+                "taxonLineage": [taxon_name],
+                "annotatedAt": "2026-02-12T00:00:00",
+                "projectId": 20740,
+                "objectId": object_id,
+            }
+
+        self.annotations = [
+            annotation(1, "validated", "Karenia", "Karenia mikimotoi<Karenia", 1),
+            annotation(3, "dubious", "Karenia", "Karenia", 2),
+            annotation(7, "validated", None, "Guinardia delicatula", 3),
+        ]
+
+        def annotations_response(body):
+            results = []
+            for item in self.annotations:
+                matches = True
+                for clause in body["query"]["bool"]["filter"]:
+                    kind, condition = next(iter(clause.items()))
+                    field, value = next(iter(condition.items()))
+                    values = value if kind == "terms" else [value]
+                    matches = matches and item[field] in values
+                if matches:
+                    results.append({"_source": item})
+            return {"hits": {"hits": results}}
+
+        bin_responses.responses[ANNOTATIONS_INDEX_NAME] = annotations_response
+        return bin_responses
+
+    def test_retrieve_annotation_counts(self, api_client, annotations):
+        properties = api_client.get("/api/v2/ifcb-bins/BIN1/").json()["properties"]
+        assert properties["annotations"] == {"validated": 2, "dubious": 1}
+        karenia, pseudo_nitzschia = properties["cellConcentrationData"]
+        assert karenia["annotations"] == {"validated": 1, "dubious": 1}
+        assert pseudo_nitzschia["annotations"] == {"validated": 0, "dubious": 0}
+
+        # missing indexes return no annotations instead of an error
+        search = annotations.searches_for(ANNOTATIONS_INDEX_NAME)[0]
+        assert search["kwargs"]["ignore_unavailable"] is True
+
+    def test_retrieve_annotation_status_filter(self, api_client, annotations):
+        properties = api_client.get("/api/v2/ifcb-bins/BIN1/", {"annotation_status": "dubious"}).json()["properties"]
+        assert properties["annotations"] == {"validated": 0, "dubious": 1}
+
+    def test_invalid_annotation_status(self, api_client, annotations):
+        for url in ("/api/v2/ifcb-bins/BIN1/", "/api/v2/ifcb-bins/BIN1/get_annotations/"):
+            response = api_client.get(url, {"annotation_status": "predicted"})
+            assert response.status_code == 400, url
+            assert "annotationStatus" in response.json()
+
+    def test_retrieve_without_annotations(self, api_client, bin_responses):
+        # Bins without annotations
+        properties = api_client.get("/api/v2/ifcb-bins/BIN1/").json()["properties"]
+        assert properties["annotations"] == {"validated": 0, "dubious": 0}
+
+    def test_retrieve_when_annotations_fail(self, api_client, bin_responses):
+        def fail(body):
+            raise RuntimeError("Opensearch error")
+
+        bin_responses.responses[ANNOTATIONS_INDEX_NAME] = fail
+        response = api_client.get("/api/v2/ifcb-bins/BIN1/")
+        assert response.status_code == 200
+        assert response.json()["properties"]["annotations"] is None
+
+    def test_species_images_annotations(self, api_client, annotations):
+        data = api_client.get("/api/v2/ifcb-bins/BIN1/get_species_images/", {"species": "Karenia"}).json()
+        # in the same order as the images, BIN1_00002 isn't annotated
+        assert [annotation["imagePid"] for annotation in data["annotations"]] == ["BIN1_00003", "BIN1_00001"]
+        assert data["annotations"][0]["status"] == "dubious"
+        assert data["annotations"][1] == {
+            "imagePid": "BIN1_00001",
+            "datasetId": "harpswell",
+            "status": "validated",
+            "species": "Karenia",
+            "taxonId": 101,
+            "taxonName": "Karenia mikimotoi<Karenia",
+            "taxonLineage": ["Karenia mikimotoi<Karenia"],
+            "annotatedAt": "2026-02-12T00:00:00",
+            "ecotaxaProjectId": 20740,
+            "ecotaxaObjectId": 1,
+        }
+        # only the returned images are looked up
+        search = annotations.searches_for(ANNOTATIONS_INDEX_NAME)[0]
+        assert {"terms": {"imagePid": ["BIN1_00003", "BIN1_00002", "BIN1_00001"]}} in search["body"]["query"]["bool"]["filter"]
+
+    def test_get_annotations(self, api_client, annotations):
+        response = api_client.get("/api/v2/ifcb-bins/BIN1/get_annotations/")
+        assert response.status_code == 200
+        data = response.json()
+        assert data["bin"] == {"pid": "BIN1", "datasetId": "harpswell", "datasetLink": "https://ifcb.example.org"}
+        assert data["statuses"] == ["validated", "dubious"]
+        assert data["counts"] == {"validated": 2, "dubious": 1}
+        assert [annotation["imagePid"] for annotation in data["annotations"]] == ["BIN1_00001", "BIN1_00003", "BIN1_00007"]
+        assert data["annotations"][0]["image"] == "https://ifcb.example.org/harpswell/BIN1_00001.png"
+        # annotations of categories that aren't a TargetSpecies are included
+        assert data["annotations"][2]["species"] is None
+
+    def test_get_annotations_filters(self, api_client, annotations):
+        data = api_client.get(
+            "/api/v2/ifcb-bins/BIN1/get_annotations/",
+            {"species": "Karenia", "annotation_status": "validated"},
+        ).json()
+        assert [annotation["imagePid"] for annotation in data["annotations"]] == ["BIN1_00001"]
+        assert data["counts"] == {"validated": 1, "dubious": 0}
+        assert api_client.get("/api/v2/ifcb-bins/BIN1/get_annotations/", {"species": "Nope"}).status_code == 400
+
+    def test_get_annotations_unknown_bin(self, api_client, annotations):
+        data = api_client.get("/api/v2/ifcb-bins/NOT_A_BIN/get_annotations/").json()
+        assert data["annotations"] == []
+        assert data["bin"]["datasetId"] is None
 
 
 class TestFixedMetrics:

@@ -199,3 +199,61 @@ class AutoclassScore(models.Model):
     class Meta:
         ordering = ["-pid"]
             
+
+# EcoTaxa annotations
+# The sync_ecotaxa_annotations task copies the validated and dubious objects of
+# each active EcotaxaProject to the "ecotaxa-annotations" Opensearch index.
+
+
+class EcotaxaProject(models.Model):
+    project_id = models.PositiveIntegerField(
+        unique=True, help_text="The numeric EcoTaxa project ID, from the project's URL"
+    )
+    title = models.CharField(max_length=200, blank=True, help_text="Filled in from EcoTaxa")
+    active = models.BooleanField(
+        default=True, help_text="Sync the project's annotations to HABhub every night"
+    )
+    last_synced = models.DateTimeField(null=True, blank=True)
+    annotation_count = models.PositiveIntegerField(
+        default=0, help_text="Validated and dubious objects found by the last sync"
+    )
+    skipped_count = models.PositiveIntegerField(
+        default=0, help_text="Objects the last sync skipped, their EcoTaxa ID isn't an IFCB image pid"
+    )
+    last_error = models.TextField(blank=True)
+
+    class Meta:
+        ordering = ["project_id"]
+        verbose_name = "EcoTaxa project"
+
+    def __str__(self):
+        return f"{self.project_id} {self.title}".strip()
+
+
+class EcotaxaTaxon(models.Model):
+    # An EcoTaxa category, and the HABhub TargetSpecies it counts as.
+    # The sync adds the categories it finds, matched to a TargetSpecies by name,
+    # including the category's parents: "Karenia mikimotoi" matches "Karenia".
+    # A category without a TargetSpecies uses its nearest parent category's, so
+    # parent categories can be added by EcoTaxa ID to map all their children.
+    taxon_id = models.PositiveIntegerField(unique=True, help_text="The EcoTaxa category ID")
+    name = models.CharField(max_length=200)
+    display_name = models.CharField(max_length=200, blank=True)
+    lineage = ArrayField(models.CharField(max_length=200), default=list, blank=True)
+    id_lineage = ArrayField(models.PositiveIntegerField(), default=list, blank=True)
+    target_species = models.ForeignKey(
+        TargetSpecies,
+        null=True,
+        blank=True,
+        on_delete=models.SET_NULL,
+        related_name="ecotaxa_taxa",
+        help_text="Annotations in this category count as this species. Changes apply after the next sync.",
+    )
+
+    class Meta:
+        ordering = ["name"]
+        verbose_name = "EcoTaxa category"
+        verbose_name_plural = "EcoTaxa categories"
+
+    def __str__(self):
+        return self.display_name or self.name

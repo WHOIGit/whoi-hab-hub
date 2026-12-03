@@ -38,3 +38,8 @@ IFCB_DASHBOARD_URL=https://habon-ifcb.whoi.edu
 # IFCB dashboard. Adjust the ingestion rate as appropriate to your resources.
 
 IFCB_DASHBOARD_THROTTLE_RATE=50
+
+# EcoTaxa login for syncing IFCB image annotations
+# ------------------------------------------------------------------------------
+ECOTAXA_USERNAME=
+ECOTAXA_PASSWORD=

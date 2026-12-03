@@ -377,11 +377,20 @@ CELERY_BEAT_SCHEDULE = {
              # Executes every 5 minutes
              'schedule': crontab(minute='*/10'),
          },
+    "sync_ecotaxa_annotations_task": {
+        "task": "habhub.ifcb_datasets.tasks.sync_ecotaxa_annotations",
+        "schedule": crontab(minute=0, hour=3),
+    },
      #"prewarm_api_cache_task": {
      #   "task": "habhub.core.tasks.prewarm_api_cache",
      #   "schedule": crontab(minute="*/5"),
      #},
 }
+
+# EcoTaxa login for syncing annotations of IFCB images, see habhub/ifcb_datasets/ecotaxa.py
+ECOTAXA_API_URL = env("ECOTAXA_API_URL", default="https://ecotaxa.obs-vlfr.fr/api")
+ECOTAXA_USERNAME = env("ECOTAXA_USERNAME", default="")
+ECOTAXA_PASSWORD = env("ECOTAXA_PASSWORD", default="")
 
 # Summernote config
 SUMMERNOTE_THEME = "bs4"
