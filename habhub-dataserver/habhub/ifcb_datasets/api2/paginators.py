@@ -1,3 +1,6 @@
+from urllib.parse import urlsplit, urlunsplit
+
+from django.conf import settings
 from rest_framework.pagination import PageNumberPagination
 from rest_framework.response import Response
 
@@ -47,7 +50,29 @@ class ScorePaginator(PageNumberPagination):
         return list(queryset.execute())
 
 
-class BinsPagination(PageNumberPagination):
+def public_url(url):
+    """
+    Swap the scheme and host of an absolute URL for settings.PUBLIC_API_URL.
+    In production requests reach Django through CloudFront and the load balancer,
+    so request.build_absolute_uri() returns the load balancer's address.
+    """
+    base = getattr(settings, "PUBLIC_API_URL", None)
+    if not url or not base:
+        return url
+    public = urlsplit(base)
+    return urlunsplit(urlsplit(url)._replace(scheme=public.scheme, netloc=public.netloc))
+
+
+class PublicLinksMixin:
+    # Pagination next/previous links that use the public API URL
+    def get_next_link(self):
+        return public_url(super().get_next_link())
+
+    def get_previous_link(self):
+        return public_url(super().get_previous_link())
+
+
+class BinsPagination(PublicLinksMixin, PageNumberPagination):
     # IfcbBinViewSet list pages, same page sizes as the v1 API
     page_size = 100
     page_size_query_param = "page_size"

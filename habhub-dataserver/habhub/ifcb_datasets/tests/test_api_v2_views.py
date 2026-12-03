@@ -333,6 +333,23 @@ class TestBins:
         # the pages share one Opensearch query
         assert len(bin_responses.searches_for(SUMMARY_INDEX_NAME)) == 1
 
+    def test_page_links_use_public_url(self, api_client, bin_responses, settings):
+        # production requests arrive with the load balancer as the host
+        settings.ALLOWED_HOSTS = ["habhub-lb.elb.amazonaws.com"]
+        settings.PUBLIC_API_URL = "https://habhub-api.whoi.edu"
+        response = api_client.get(
+            "/api/v2/ifcb-bins/",
+            dict(DATE_PARAMS, page_size=1),
+            HTTP_HOST="habhub-lb.elb.amazonaws.com",
+        )
+        assert response.json()["next"].startswith("https://habhub-api.whoi.edu/api/v2/ifcb-bins/?")
+        page_2 = api_client.get(
+            "/api/v2/ifcb-bins/",
+            dict(DATE_PARAMS, page_size=1, page=2),
+            HTTP_HOST="habhub-lb.elb.amazonaws.com",
+        ).json()
+        assert page_2["previous"].startswith("https://habhub-api.whoi.edu/api/v2/ifcb-bins/?")
+
     def make_bookmark(self, **fields):
         return MapBookmark.objects.create(
             **dict(

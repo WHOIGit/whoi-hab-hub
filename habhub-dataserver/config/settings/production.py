@@ -16,6 +16,9 @@ METADATA_URI = os.environ["ECS_CONTAINER_METADATA_URI"]
 container_metadata = requests.get(METADATA_URI).json()
 ALLOWED_HOSTS.append(container_metadata["Networks"][0]["IPv4Addresses"][0])
 DEBUG = False
+# Public address of the API, for absolute links like pagination. Requests come
+# through CloudFront and the load balancer, so the request host is the load balancer.
+PUBLIC_API_URL = env("DJANGO_PUBLIC_API_URL", default="https://habhub-api.whoi.edu")
 
 # DATABASES
 # ------------------------------------------------------------------------------

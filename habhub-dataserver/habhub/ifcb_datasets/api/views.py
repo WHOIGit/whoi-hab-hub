@@ -24,13 +24,14 @@ from .serializers import (
 )
 from .mixins import DatasetFiltersMixin, BinFiltersMixin
 from .cache_utils import create_cache_key
+from habhub.ifcb_datasets.api2.paginators import PublicLinksMixin
 from drf_spectacular.utils import extend_schema
 
 
 # CACHE_TTL = env("CACHE_TTL", default=60 * 60)
 
 
-class StandardResultsSetPagination(PageNumberPagination):
+class StandardResultsSetPagination(PublicLinksMixin, PageNumberPagination):
     page_size = 100
     page_size_query_param = "page_size"
     max_page_size = 1000
