@@ -323,6 +323,8 @@ SPECTACULAR_SETTINGS = {
     "SERVE_INCLUDE_SCHEMA": False,
     "SWAGGER_UI_DIST": "SIDECAR",
     "SWAGGER_UI_FAVICON_HREF": "SIDECAR",
+    # parameter fields are editable without clicking "Try it out" first
+    "SWAGGER_UI_SETTINGS": {"deepLinking": True, "tryItOutEnabled": True},
     "REDOC_DIST": "SIDECAR",
     # the CamelCaseJSONRenderer changes the response keys
     "POSTPROCESSING_HOOKS": [

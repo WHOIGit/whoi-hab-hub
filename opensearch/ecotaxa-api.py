@@ -1,9 +1,6 @@
 import requests
 
 BASE = "https://ecotaxa.obs-vlfr.fr/api"
-
-username = "eandrews@whoi.edu"
-password = "AV131ion!"
 project_id = 20825
 
 # 1) Login
