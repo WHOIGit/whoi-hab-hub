@@ -1,5 +1,7 @@
 import copy
+import csv
 import datetime
+import io
 
 import pytest
 from django.utils import timezone
@@ -413,6 +415,110 @@ class TestBins:
             HTTP_HOST="habhub-lb.elb.amazonaws.com",
         ).json()
         assert page_2["previous"].startswith("https://habhub-api.whoi.edu/api/v2/ifcb-bins/?")
+
+    def add_model_counts(self):
+        # binResult() with modelCounts, Karenia in BIN1
+        karenia = self.bins[0]["fields"]["binResult"][0]["species"]["Karenia"]
+        karenia["modelCounts"] = [["modelA", 2, 3], ["modelB", 2, 2], ["modelC", 0, 0]]
+        karenia["agreementCounts"] = {"any": [3, 4], "majority": [1, 2], "strict": [0, 0]}
+        for item in self.bins:
+            for name, result in item["fields"]["binResult"][0]["species"].items():
+                result.setdefault("modelCounts", [["modelA", 0, 0]])
+                result.setdefault("agreementCounts", {"any": [0, 0], "majority": [0, 0], "strict": [0, 0]})
+
+    def test_model_counts(self, api_client, bin_responses):
+        self.add_model_counts()
+        response = api_client.get("/api/v2/ifcb-bins/", dict(DATE_PARAMS, model_counts="true"))
+
+        assert response.status_code == 200
+        assert script_field_params(bin_responses.searches_for(SUMMARY_INDEX_NAME)[0])["modelCounts"] is True
+        karenia = response.json()["features"][1]["properties"]["cellConcentrationData"][0]
+        # a list, so the model IDs aren't camelCased
+        assert karenia["modelCounts"] == [
+            {"modelId": "modelA", "imageCount": 2, "cellCount": 3},
+            {"modelId": "modelB", "imageCount": 2, "cellCount": 2},
+            {"modelId": "modelC", "imageCount": 0, "cellCount": 0},
+        ]
+        assert karenia["agreementCounts"] == {
+            "any": {"imageCount": 3, "cellCount": 4},
+            "majority": {"imageCount": 1, "cellCount": 2},
+            "strict": {"imageCount": 0, "cellCount": 0},
+        }
+
+    def test_model_counts_off_by_default(self, api_client, bin_responses):
+        data = api_client.get("/api/v2/ifcb-bins/", DATE_PARAMS).json()
+
+        assert "modelCounts" not in script_field_params(bin_responses.searches_for(SUMMARY_INDEX_NAME)[0])
+        assert "modelCounts" not in data["features"][0]["properties"]["cellConcentrationData"][0]
+
+    def test_model_counts_invalid(self, api_client, bin_responses):
+        response = api_client.get("/api/v2/ifcb-bins/", dict(DATE_PARAMS, model_counts="yes"))
+
+        assert response.status_code == 400
+        assert "modelCounts" in response.json()
+
+    def test_model_counts_detail(self, api_client, bin_responses):
+        self.add_model_counts()
+        data = api_client.get("/api/v2/ifcb-bins/BIN1/", {"model_counts": "true"}).json()
+
+        karenia = data["properties"]["cellConcentrationData"][0]
+        assert karenia["agreementCounts"]["majority"] == {"imageCount": 1, "cellCount": 2}
+
+    def test_csv(self, api_client, bin_responses):
+        response = api_client.get("/api/v2/ifcb-bins/", dict(DATE_PARAMS, format="csv"))
+
+        assert response.status_code == 200
+        assert response["Content-Type"].startswith("text/csv")
+        rows = list(csv.reader(io.StringIO(response.content.decode())))
+        assert rows[0] == [
+            "sample_time", "latitude", "longitude", "bin", "dataset_id", "ml_analyzed",
+            "models_run", "models_required",
+            "Karenia cell_concentration", "Karenia image_count", "Karenia cell_count", "Karenia models_agreed",
+            "Pseudo-nitzschia cell_concentration", "Pseudo-nitzschia image_count",
+            "Pseudo-nitzschia cell_count", "Pseudo-nitzschia models_agreed",
+        ]
+        # newest first, like the JSON list
+        assert [row[3] for row in rows[1:]] == ["BIN2", "BIN1"]
+        assert rows[2][:8] == ["2026-08-10T12:00:00Z", "43.9", "-70.1", "BIN1", "harpswell", "4.17", "3", "2"]
+        assert rows[2][8:12] == ["719", "3", "3", "2"]
+
+    def test_csv_model_counts(self, api_client, bin_responses):
+        self.add_model_counts()
+        response = api_client.get(
+            "/api/v2/ifcb-bins/", dict(DATE_PARAMS, format="csv", model_counts="true", species="Karenia")
+        )
+
+        rows = list(csv.reader(io.StringIO(response.content.decode())))
+        header = rows[0]
+        assert header[8:] == [
+            "Karenia cell_concentration", "Karenia image_count", "Karenia cell_count", "Karenia models_agreed",
+            "Karenia modelA image_count", "Karenia modelB image_count", "Karenia modelC image_count",
+            "Karenia any image_count", "Karenia any cell_count",
+            "Karenia majority image_count", "Karenia majority cell_count",
+            "Karenia strict image_count", "Karenia strict cell_count",
+        ]
+        bin1 = dict(zip(header, rows[2]))
+        assert bin1["Karenia modelA image_count"] == "2"
+        assert bin1["Karenia majority image_count"] == "1"
+        assert bin1["Karenia any cell_count"] == "4"
+        # modelB and modelC weren't run on BIN2
+        bin2 = dict(zip(header, rows[1]))
+        assert bin2["Karenia modelA image_count"] == "0"
+        assert bin2["Karenia modelB image_count"] == ""
+
+    def test_csv_bookmark_not_paginated(self, api_client, bin_responses):
+        bookmark = self.make_bookmark()
+        response = api_client.get("/api/v2/ifcb-bins/", {"bookmark": bookmark.pk, "format": "csv", "page_size": 1})
+
+        rows = list(csv.reader(io.StringIO(response.content.decode())))
+        # every Bin, not one page
+        assert len(rows) == 3
+
+    def test_csv_error(self, api_client, bin_responses):
+        response = api_client.get("/api/v2/ifcb-bins/", dict(DATE_PARAMS, format="csv", agreement="most"))
+
+        assert response.status_code == 400
+        assert "agreement" in response.content.decode()
 
     def make_bookmark(self, **fields):
         return MapBookmark.objects.create(

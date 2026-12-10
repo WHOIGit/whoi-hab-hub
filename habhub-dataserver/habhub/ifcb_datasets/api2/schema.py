@@ -307,6 +307,24 @@ SPATIAL_GRID_SCHEMA = extend_schema_view(
 )
 
 
+MODEL_COUNTS = OpenApiParameter(
+    "model_counts", OpenApiTypes.BOOL, QUERY,
+    description=(
+        "true to add modelCounts (each model's images and cells of the species above "
+        "the threshold, by model ID) and agreementCounts (the images and cells with "
+        "enough votes for any, majority and strict agreement) to each species. "
+        "Default: false."
+    ),
+)
+FORMAT = OpenApiParameter(
+    "format", OpenApiTypes.STR, QUERY, enum=["json", "csv"],
+    description=(
+        "csv returns one row per Bin with columns like \"<species> cell_concentration\", "
+        "and with model_counts=true \"<species> <modelId> image_count\" and "
+        "\"<species> majority image_count\". CSV responses aren't paginated. Default: json."
+    ),
+)
+
 BIN_FEATURE_EXAMPLE = {
     "id": "D20261201T163001_IFCB125",
     "type": "Feature",
@@ -348,9 +366,9 @@ BINS_SCHEMA = extend_schema_view(
         description=(
             "Every Bin matching the filters, newest first, with each species' cell "
             "concentration. Returns all Bins unless page or page_size is set. Requests "
-            "with a bookmark are always paginated."
+            "with a bookmark are paginated, except format=csv which returns every Bin."
         ),
-        parameters=[BOOKMARK, *date_params("1 month"), SPECIES, AGREEMENT, SCORE_GTE, MODEL_ID, DATASET_ID, *BBOX, *ANNOTATED_FILTERS, *page_params(100, 1000)],
+        parameters=[BOOKMARK, *date_params("1 month"), SPECIES, AGREEMENT, SCORE_GTE, MODEL_ID, DATASET_ID, *BBOX, *ANNOTATED_FILTERS, MODEL_COUNTS, FORMAT, *page_params(100, 1000)],
         responses={
             200: json_response(
                 "GeoJSON FeatureCollection, one Feature per Bin. Paginated responses add "
@@ -382,7 +400,7 @@ BINS_SCHEMA = extend_schema_view(
         ),
         parameters=[
             OpenApiParameter("id", OpenApiTypes.STR, PATH, description="Bin pid, ex: D20261201T163001_IFCB125."),
-            SPECIES, AGREEMENT, SCORE_GTE, MODEL_ID, ANNOTATION_STATUS,
+            SPECIES, AGREEMENT, SCORE_GTE, MODEL_ID, ANNOTATION_STATUS, MODEL_COUNTS, FORMAT,
         ],
         responses={
             200: json_response(

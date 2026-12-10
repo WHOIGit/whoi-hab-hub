@@ -20,9 +20,11 @@ from rest_framework.decorators import action
 # from rest_framework.reverse import reverse
 from rest_framework.exceptions import APIException, NotFound, ValidationError
 from rest_framework.response import Response
+from rest_framework.settings import api_settings
 from rest_framework_gis.fields import GeometryField
 from .mixins import ScoresFiltersMixin
 from .paginators import BinsPagination
+from .renderers import BinsCSVRenderer
 from .schema import (
     BIN_LOCATIONS_SCHEMA,
     BINS_SCHEMA,
@@ -772,6 +774,8 @@ class ModelAgreementMixin(ScoresFiltersMixin):
         # script params can't contain nulls, so only add the model filter if it's set
         if options["model_list"]:
             params["models"] = options["model_list"]
+        if options.get("model_counts"):
+            params["modelCounts"] = True
         return params
 
     def fetch_bins(self, options, extra_filters=None, bool_query=None, include_images=False):
@@ -1148,6 +1152,22 @@ class IfcbBinViewSet(BookmarkFiltersMixin, AnnotatedBinsMixin, ModelAgreementMix
     # default max number of images returned by get_species_images. The "limit"
     # param changes it, "all" returns every image
     images_limit = 50
+    # format=csv returns the list as CSV
+    renderer_classes = [*api_settings.DEFAULT_RENDERER_CLASSES, BinsCSVRenderer]
+
+    def get_options(self, filter_species=True):
+        options = super().get_options(filter_species)
+        # model_counts=true adds each model's counts and the counts for each
+        # agreement level to the species results
+        param = self.query_params.get("model_counts", "false")
+        if param not in ("true", "false"):
+            raise ValidationError({"model_counts": "Use true or false"})
+        options["model_counts"] = param == "true"
+        return options
+
+    def is_csv(self):
+        renderer = getattr(self.request, "accepted_renderer", None)
+        return getattr(renderer, "format", None) == BinsCSVRenderer.format
 
     def is_paginated(self):
         return self.bookmark is not None or any(
@@ -1204,6 +1224,17 @@ class IfcbBinViewSet(BookmarkFiltersMixin, AnnotatedBinsMixin, ModelAgreementMix
                 "cell_count": result["cellCount"],
                 "models_agreed": result["modelsAgreed"],
             }
+            if "modelCounts" in result:
+                # lists instead of dicts so the camelCase renderer doesn't change
+                # the model IDs
+                species_data["model_counts"] = [
+                    {"model_id": model, "image_count": image_count, "cell_count": cell_count}
+                    for model, image_count, cell_count in result["modelCounts"]
+                ]
+                species_data["agreement_counts"] = {
+                    level: {"image_count": counts[0], "cell_count": counts[1]}
+                    for level, counts in result["agreementCounts"].items()
+                }
             if images is not None:
                 species_data["image_numbers"] = images.get(species, [])
             cell_concentration_data.append(species_data)
@@ -1268,7 +1299,8 @@ class IfcbBinViewSet(BookmarkFiltersMixin, AnnotatedBinsMixin, ModelAgreementMix
             ]
             cache.set(cache_key, geojson, self.cache_timeout)
 
-        if not self.is_paginated():
+        # CSV has every Bin, the pagination links would be lost
+        if not self.is_paginated() or self.is_csv():
             return Response(geojson)
 
         paginator = BinsPagination()

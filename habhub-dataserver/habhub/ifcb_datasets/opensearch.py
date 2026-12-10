@@ -247,6 +247,10 @@ def build_image_fields(species_images):
 #   models: optional list of model IDs to use, omitted for all models
 #           (script params can't contain nulls)
 #   includeImages: optional, true to return the images that count
+#   modelCounts: optional, true to also return each model's images and cells
+#                ('modelCounts': [[modelId, images, cells], ...]) and the images and
+#                cells with enough votes for each agreement level
+#                ('agreementCounts': {any|majority|strict: [images, cells]})
 BIN_RESULT_FUNCTION = """
 Map binResult(Map doc, Map params) {
     if (doc['mlAnalyzed'].size() == 0 || doc['point'].size() == 0) {
@@ -276,6 +280,9 @@ Map binResult(Map doc, Map params) {
         modelsRequired = modelsRun / 2 + 1;
     }
     boolean includeImages = params.containsKey('includeImages') && params.includeImages;
+    boolean modelCounts = params.containsKey('modelCounts') && params.modelCounts;
+    // models needed for each agreement level, for modelCounts
+    int[] levelRequired = new int[] {1, modelsRun / 2 + 1, modelsRun * 4 / 5 + 1};
 
     Map speciesResults = new HashMap();
     for (def species : params.species) {
@@ -307,6 +314,9 @@ Map binResult(Map doc, Map params) {
         int[] cells = new int[total];
         int[] starts = new int[modelsRun];
         int[] counts = new int[modelsRun];
+        // images and cells each model found, for modelCounts
+        long[] modelImages = new long[modelsRun];
+        long[] modelCells = new long[modelsRun];
         int modelsAgreed = 0;
         int offset = 0;
         for (int m = 0; m < modelsRun && total > 0; m++) {
@@ -339,8 +349,10 @@ Map binResult(Map doc, Map params) {
                     buckets[offset + count] = bucket;
                     cells[offset + count] = imageCells;
                     count += 1;
+                    modelCells[m] += imageCells;
                 }
             }
+            modelImages[m] = count;
             if (count > 0) {
                 starts[modelsAgreed] = offset;
                 counts[modelsAgreed] = count;
@@ -352,8 +364,11 @@ Map binResult(Map doc, Map params) {
         long imageCount = 0;
         long cellCount = 0;
         List countedImages = new ArrayList();
-        if (modelsAgreed >= modelsRequired) {
-            if (modelsAgreed == 1 && !includeImages) {
+        // images and cells with enough votes for each agreement level, for modelCounts
+        long[] levelImages = new long[3];
+        long[] levelCells = new long[3];
+        if (modelsAgreed >= modelsRequired || (modelCounts && modelsAgreed > 0)) {
+            if (modelsAgreed == 1 && !includeImages && !modelCounts) {
                 // one model's images all count
                 imageCount = counts[0];
                 for (int i = 0; i < counts[0]; i++) {
@@ -397,13 +412,21 @@ Map binResult(Map doc, Map params) {
                             positions[m] += 1;
                         }
                     }
-                    if (votes >= modelsRequired) {
-                        // the models can disagree on the number of cells, use the
-                        // median rounded down
-                        int imageCells = voteCells[votes / 2];
-                        if (votes % 2 == 0) {
-                            imageCells = (voteCells[votes / 2 - 1] + voteCells[votes / 2]) / 2;
+                    // the models can disagree on the number of cells, use the
+                    // median rounded down
+                    int imageCells = voteCells[votes / 2];
+                    if (votes % 2 == 0) {
+                        imageCells = (voteCells[votes / 2 - 1] + voteCells[votes / 2]) / 2;
+                    }
+                    if (modelCounts) {
+                        for (int level = 0; level < 3; level++) {
+                            if (votes >= levelRequired[level]) {
+                                levelImages[level] += 1;
+                                levelCells[level] += imageCells;
+                            }
                         }
+                    }
+                    if (votes >= modelsRequired) {
                         imageCount += 1;
                         cellCount += imageCells;
                         if (includeImages) {
@@ -422,6 +445,18 @@ Map binResult(Map doc, Map params) {
         ];
         if (includeImages) {
             speciesResult.put('images', countedImages);
+        }
+        if (modelCounts) {
+            List perModel = new ArrayList();
+            for (int m = 0; m < modelsRun; m++) {
+                perModel.add([modelIds.get(m), modelImages[m], modelCells[m]]);
+            }
+            speciesResult.put('modelCounts', perModel);
+            speciesResult.put('agreementCounts', [
+                'any': [levelImages[0], levelCells[0]],
+                'majority': [levelImages[1], levelCells[1]],
+                'strict': [levelImages[2], levelCells[2]]
+            ]);
         }
         speciesResults.put(species, speciesResult);
     }
