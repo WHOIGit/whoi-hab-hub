@@ -17,7 +17,7 @@ from rest_framework import status, viewsets
 from rest_framework.decorators import action
 
 # from rest_framework.reverse import reverse
-from rest_framework.exceptions import NotFound, ValidationError
+from rest_framework.exceptions import APIException, NotFound, ValidationError
 from rest_framework.response import Response
 from rest_framework_gis.fields import GeometryField
 from .mixins import ScoresFiltersMixin
@@ -162,10 +162,144 @@ class BookmarkFiltersMixin:
         }
 
 
+# EcoTaxa annotations from the "ecotaxa-annotations" index.
+# The "annotation_status" param filters them: validated, dubious or both (default).
+# List views take "annotated=true" to only return Bins or images with annotations.
+class AnnotationsMixin:
+    # a Bin has a few thousand images at most
+    annotations_limit = 10000
+    # max values in an Opensearch terms query (index.max_terms_count)
+    max_annotated_values = 65536
+    annotated_page_size = 10000
+
+    def annotated_only(self):
+        param = self.query_params.get("annotated", "false")
+        if param not in ("true", "false"):
+            raise ValidationError({"annotated": "Use true or false"})
+        return param == "true"
+
+    def annotated_filter(self, field):
+        """
+        Terms query for the binPid or imagePid of every annotation matching the
+        request's date range, dataset, bounding box and annotation_status filters,
+        None if the "annotated" param isn't set.
+        """
+        if not self.annotated_only():
+            return None
+        query = self.handle_query_param_filters()["query"]["bool"]
+        # the annotations index has the same sampleTime/datasetId/point fields, but
+        # the species/model/score filters are for the classifier results
+        filters = [
+            clause
+            for clause in query["must"]
+            if not {"species", "modelId"} & clause.get("terms", {}).keys()
+            and "score" not in clause.get("range", {})
+        ]
+        if query.get("filter"):
+            filters.append(query["filter"])
+        filters.append({"terms": {"status": self.get_annotation_statuses()}})
+
+        composite = {
+            "size": self.annotated_page_size,
+            "sources": [{"value": {"terms": {"field": field}}}],
+        }
+        body = {
+            "size": 0,
+            "query": {"bool": {"filter": filters}},
+            "aggs": {"values": {"composite": composite}},
+        }
+        os_client = connect_opensearch()
+        values = []
+        # page through the unique values
+        while True:
+            response = os_client.search(
+                index=ANNOTATIONS_INDEX_NAME, body=body, ignore_unavailable=True, request_timeout=60
+            )
+            results = response.get("aggregations", {}).get("values", {})
+            buckets = results.get("buckets", [])
+            values.extend(bucket["key"]["value"] for bucket in buckets)
+            if len(values) > self.max_annotated_values:
+                raise ValidationError(
+                    {"annotated": "Too many annotated results, use a shorter date range or smaller area"}
+                )
+            if len(buckets) < self.annotated_page_size or not results.get("after_key"):
+                break
+            composite["after"] = results["after_key"]
+        return {"terms": {field: values}}
+
+    def get_annotation_statuses(self):
+        param = self.request.query_params.get("annotation_status")
+        if not param:
+            return list(ANNOTATION_STATUSES)
+        statuses = [status.strip() for status in param.split(",") if status.strip()]
+        unknown = [status for status in statuses if status not in ANNOTATION_STATUSES]
+        if unknown or not statuses:
+            raise ValidationError(
+                {"annotation_status": f"Use {' or '.join(ANNOTATION_STATUSES)}, comma separated"}
+            )
+        return statuses
+
+    def fetch_annotations(self, bin_pid, image_pids=None, species=None):
+        """The annotations of a Bin's images, ordered by image number."""
+        filters = [
+            {"term": {"binPid": bin_pid}},
+            {"terms": {"status": self.get_annotation_statuses()}},
+        ]
+        if image_pids is not None:
+            filters.append({"terms": {"imagePid": list(image_pids)}})
+        if species:
+            filters.append({"term": {"species": species}})
+        response = connect_opensearch().search(
+            index=ANNOTATIONS_INDEX_NAME,
+            body={
+                "size": self.annotations_limit,
+                "query": {"bool": {"filter": filters}},
+                "sort": [{"imageNumber": "asc"}, {"projectId": "asc"}],
+            },
+            # no annotations until the index is created by the first sync
+            ignore_unavailable=True,
+            request_timeout=30,
+        )
+        return [self.format_annotation(hit["_source"]) for hit in response["hits"]["hits"]]
+
+    def format_annotation(self, source):
+        return OrderedDict(
+            image_pid=source["imagePid"],
+            dataset_id=source.get("datasetId"),
+            status=source["status"],
+            species=source.get("species"),
+            taxon_id=source.get("taxonId"),
+            taxon_name=source.get("taxonName"),
+            taxon_lineage=source.get("taxonLineage", []),
+            annotated_at=source.get("annotatedAt"),
+            ecotaxa_project_id=source.get("projectId"),
+            ecotaxa_object_id=source.get("objectId"),
+        )
+
+    def try_fetch_annotations(self, *args, **kwargs):
+        # the annotations are extra information, return None instead of failing
+        # the Bin's response if they can't be fetched
+        try:
+            return self.fetch_annotations(*args, **kwargs)
+        except ValidationError:
+            raise
+        except Exception as err:
+            print("Annotations error", err)
+            return None
+
+    @staticmethod
+    def count_annotations(annotations, species=None):
+        counts = OrderedDict((status, 0) for status in ANNOTATION_STATUSES)
+        for annotation in annotations:
+            if species is None or annotation["species"] == species:
+                counts[annotation["status"]] += 1
+        return counts
+
+
 # API view to return base species score resutls from AWS Opensearch. Takes the
 # BookmarkFiltersMixin "bookmark" param.
 @SPECIES_SCORES_SCHEMA
-class SpeciesScoresIndexViewSet(BookmarkFiltersMixin, ScoresFiltersMixin, viewsets.ViewSet):
+class SpeciesScoresIndexViewSet(BookmarkFiltersMixin, ScoresFiltersMixin, AnnotationsMixin, viewsets.ViewSet):
     # Pages through the image score documents with Opensearch search_after.
     # The sort needs a unique key so a page can end in the middle of a Bin: Bins
     # have thousands of documents with the same sampleTime, one per image per model.
@@ -217,6 +351,19 @@ class SpeciesScoresIndexViewSet(BookmarkFiltersMixin, ScoresFiltersMixin, viewse
             )
 
         query = self.handle_query_param_filters()
+        # only the images with annotations
+        try:
+            annotated = self.annotated_filter("imagePid")
+        except ValidationError:
+            raise
+        except Exception as err:
+            print("Annotations error", err)
+            return Response(
+                {"statusCode": 502, "body": "Error Running Query"},
+                status=status.HTTP_502_BAD_GATEWAY,
+            )
+        if annotated:
+            query["query"]["bool"]["must"].append(annotated)
         # search_before pages backwards: search in reverse order after the first
         # document of the current page, then reverse the results
         order = "desc" if search_before else "asc"
@@ -696,6 +843,9 @@ class ModelAgreementMixin(ScoresFiltersMixin):
         ]
 
     def error_response(self, err):
+        # invalid params raised while querying keep their own status, ex: 400
+        if isinstance(err, APIException):
+            raise err
         print(err)
         return Response(
             {
@@ -706,12 +856,26 @@ class ModelAgreementMixin(ScoresFiltersMixin):
         )
 
 
+# Views that query the Bin summary index: "annotated=true" limits the Bins to
+# those with EcoTaxa annotations. Goes before ModelAgreementMixin in the bases.
+class AnnotatedBinsMixin(AnnotationsMixin):
+    @cached_property
+    def annotated_bins_filter(self):
+        # looked up once per request, the views can build several queries
+        return self.annotated_filter("binPid")
+
+    def get_bool_query(self, extra_filters=None):
+        if self.annotated_bins_filter:
+            extra_filters = [*(extra_filters or []), self.annotated_bins_filter]
+        return super().get_bool_query(extra_filters)
+
+
 # API view to return spatial grid of species cell concentrations from AWS Opensearch.
 # Matches the response format of the v1 "ifcb-spatial-grid" endpoint, with the model
 # agreement options from ModelAgreementMixin. The list view aggregates the Bins into
 # grid squares in Opensearch, the detail view gets each Bin in the grid square.
 @SPATIAL_GRID_SCHEMA
-class IfcbSpatialGridViewSet(ModelAgreementMixin, viewsets.ViewSet):
+class IfcbSpatialGridViewSet(AnnotatedBinsMixin, ModelAgreementMixin, viewsets.ViewSet):
     default_grid_level = 0.5
 
     def get_options(self, filter_species=True):
@@ -975,81 +1139,6 @@ class IfcbSpatialGridViewSet(ModelAgreementMixin, viewsets.ViewSet):
 DEFAULT_DASHBOARD_URL = "https://habon-ifcb.whoi.edu"
 
 
-# EcoTaxa annotations of the Bin's images from the "ecotaxa-annotations" index.
-# The "annotation_status" param filters them: validated, dubious or both (default).
-class AnnotationsMixin:
-    # a Bin has a few thousand images at most
-    annotations_limit = 10000
-
-    def get_annotation_statuses(self):
-        param = self.request.query_params.get("annotation_status")
-        if not param:
-            return list(ANNOTATION_STATUSES)
-        statuses = [status.strip() for status in param.split(",") if status.strip()]
-        unknown = [status for status in statuses if status not in ANNOTATION_STATUSES]
-        if unknown or not statuses:
-            raise ValidationError(
-                {"annotation_status": f"Use {' or '.join(ANNOTATION_STATUSES)}, comma separated"}
-            )
-        return statuses
-
-    def fetch_annotations(self, bin_pid, image_pids=None, species=None):
-        """The annotations of a Bin's images, ordered by image number."""
-        filters = [
-            {"term": {"binPid": bin_pid}},
-            {"terms": {"status": self.get_annotation_statuses()}},
-        ]
-        if image_pids is not None:
-            filters.append({"terms": {"imagePid": list(image_pids)}})
-        if species:
-            filters.append({"term": {"species": species}})
-        response = connect_opensearch().search(
-            index=ANNOTATIONS_INDEX_NAME,
-            body={
-                "size": self.annotations_limit,
-                "query": {"bool": {"filter": filters}},
-                "sort": [{"imageNumber": "asc"}, {"projectId": "asc"}],
-            },
-            # no annotations until the index is created by the first sync
-            ignore_unavailable=True,
-            request_timeout=30,
-        )
-        return [self.format_annotation(hit["_source"]) for hit in response["hits"]["hits"]]
-
-    def format_annotation(self, source):
-        return OrderedDict(
-            image_pid=source["imagePid"],
-            dataset_id=source.get("datasetId"),
-            status=source["status"],
-            species=source.get("species"),
-            taxon_id=source.get("taxonId"),
-            taxon_name=source.get("taxonName"),
-            taxon_lineage=source.get("taxonLineage", []),
-            annotated_at=source.get("annotatedAt"),
-            ecotaxa_project_id=source.get("projectId"),
-            ecotaxa_object_id=source.get("objectId"),
-        )
-
-    def try_fetch_annotations(self, *args, **kwargs):
-        # the annotations are extra information, return None instead of failing
-        # the Bin's response if they can't be fetched
-        try:
-            return self.fetch_annotations(*args, **kwargs)
-        except ValidationError:
-            raise
-        except Exception as err:
-            print("Annotations error", err)
-            return None
-
-    @staticmethod
-    def count_annotations(annotations, species=None):
-        counts = OrderedDict((status, 0) for status in ANNOTATION_STATUSES)
-        for annotation in annotations:
-            if species is None or annotation["species"] == species:
-                counts[annotation["status"]] += 1
-        return counts
-
-
 # API view to return IFCB Bin metadata and species results from AWS Opensearch, like
 # the v1 "ifcb-bins" endpoint, with the model agreement options from
 # ModelAgreementMixin. The detail view also returns the images that count for each
@@ -1060,7 +1149,7 @@ class AnnotationsMixin:
 # Other query params override the bookmark's. Pass "page" and/or "page_size" to
 # paginate the list, lists for a bookmark are always paginated.
 @BINS_SCHEMA
-class IfcbBinViewSet(BookmarkFiltersMixin, ModelAgreementMixin, AnnotationsMixin, viewsets.ViewSet):
+class IfcbBinViewSet(BookmarkFiltersMixin, AnnotatedBinsMixin, ModelAgreementMixin, viewsets.ViewSet):
     # Bin pids are the lookup value
     lookup_value_regex = "[^/]+"
     # the list view returns every Bin, so default to a shorter range than the
@@ -1367,7 +1456,7 @@ class IfcbBinViewSet(BookmarkFiltersMixin, ModelAgreementMixin, AnnotationsMixin
 # geotile grid fine enough (~7 cm) that only Bins at the same location are combined, so
 # fixed stations are one point and ship tracks a point for each Bin.
 @BIN_LOCATIONS_SCHEMA
-class IfcbBinLocationsViewSet(ModelAgreementMixin, viewsets.ViewSet):
+class IfcbBinLocationsViewSet(AnnotatedBinsMixin, ModelAgreementMixin, viewsets.ViewSet):
     # geotile_grid precision, 29 is the max (~7 cm tiles)
     tile_precision = 29
     # number of locations to return per page of the composite aggregation

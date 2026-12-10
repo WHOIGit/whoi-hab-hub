@@ -124,6 +124,22 @@ def json_response(description, example=None, name="Example"):
     )
 
 
+ANNOTATION_STATUS = OpenApiParameter(
+    "annotation_status", OpenApiTypes.STR, QUERY,
+    description=(
+        "EcoTaxa annotation status: validated, dubious or both comma separated. "
+        "Default: validated,dubious."
+    ),
+)
+ANNOTATED = OpenApiParameter(
+    "annotated", OpenApiTypes.BOOL, QUERY,
+    description=(
+        "true to only return results with EcoTaxa annotations, filtered by "
+        "annotation_status. Default: false."
+    ),
+)
+ANNOTATED_FILTERS = [ANNOTATED, ANNOTATION_STATUS]
+
 SPECIES_SCORES_SCHEMA = extend_schema_view(
     list=extend_schema(
         operation_id="v2_ifcb_species_scores_list",
@@ -145,6 +161,7 @@ SPECIES_SCORES_SCHEMA = extend_schema_view(
                 description="Only return records with a score of at least this value.",
             ),
             *BBOX,
+            *ANNOTATED_FILTERS,
             *page_params(1000, 10000),
             OpenApiParameter(
                 "search_after", OpenApiTypes.STR, QUERY,
@@ -208,6 +225,7 @@ GRID_FILTERS = [
     MODEL_ID,
     DATASET_ID,
     *BBOX,
+    *ANNOTATED_FILTERS,
 ]
 GRID_LEVEL = OpenApiParameter(
     "grid_level", OpenApiTypes.FLOAT, QUERY, default=0.5,
@@ -309,13 +327,6 @@ BIN_FEATURE_EXAMPLE = {
     },
 }
 
-ANNOTATION_STATUS = OpenApiParameter(
-    "annotation_status", OpenApiTypes.STR, QUERY,
-    description=(
-        "EcoTaxa annotation status: validated, dubious or both comma separated. "
-        "Default: validated,dubious."
-    ),
-)
 ANNOTATION_EXAMPLE = {
     "imagePid": "D20241120T164038_IFCB193_05063",
     "datasetId": "azmp",
@@ -339,7 +350,7 @@ BINS_SCHEMA = extend_schema_view(
             "concentration. Returns all Bins unless page or page_size is set. Requests "
             "with a bookmark are always paginated."
         ),
-        parameters=[BOOKMARK, *date_params("1 month"), SPECIES, AGREEMENT, SCORE_GTE, MODEL_ID, DATASET_ID, *BBOX, *page_params(100, 1000)],
+        parameters=[BOOKMARK, *date_params("1 month"), SPECIES, AGREEMENT, SCORE_GTE, MODEL_ID, DATASET_ID, *BBOX, *ANNOTATED_FILTERS, *page_params(100, 1000)],
         responses={
             200: json_response(
                 "GeoJSON FeatureCollection, one Feature per Bin. Paginated responses add "
@@ -454,7 +465,7 @@ BIN_LOCATIONS_SCHEMA = extend_schema_view(
             "for showing all sampling locations on a map. Doesn't calculate any species "
             "results."
         ),
-        parameters=[*date_params(), DATASET_ID, *BBOX],
+        parameters=[*date_params(), DATASET_ID, *BBOX, *ANNOTATED_FILTERS],
         responses={
             200: json_response(
                 "GeoJSON FeatureCollection, one Feature per location.",

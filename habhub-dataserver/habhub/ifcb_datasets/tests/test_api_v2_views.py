@@ -58,6 +58,30 @@ def script_params(search):
 class TestSpatialGridList:
     url = "/api/v2/ifcb-spatial-grid/"
 
+    def test_annotated(self, api_client, grid_response):
+        response = annotated_values_response({"binPid": ["BIN1", "BIN2"]})
+        grid_response.responses[ANNOTATIONS_INDEX_NAME] = response
+
+        result = api_client.get(self.url, dict(DATE_PARAMS, annotated="true", annotation_status="dubious"))
+
+        assert result.status_code == 200
+        query = grid_response.searches_for(SUMMARY_INDEX_NAME)[0]["body"]["query"]["bool"]
+        assert {"terms": {"binPid": ["BIN1", "BIN2"]}} in query["must"]
+        assert {"terms": {"status": ["dubious"]}} in response.requests[0]["query"]["bool"]["filter"]
+        # the annotated Bins are looked up once
+        assert len(response.requests) == 1
+
+    def test_annotated_invalid_status(self, api_client, grid_response):
+        result = api_client.get(self.url, dict(DATE_PARAMS, annotated="true", annotation_status="nope"))
+        assert result.status_code == 400
+
+    def test_annotated_error(self, api_client, grid_response):
+        def fail(body):
+            raise RuntimeError("Opensearch error")
+
+        grid_response.responses[ANNOTATIONS_INDEX_NAME] = fail
+        assert api_client.get(self.url, dict(DATE_PARAMS, annotated="true")).status_code == 502
+
     @pytest.fixture
     def grid_response(self, fake_opensearch, target_species):
         # one grid square at (-70, 44), keys are the grid point indexes for 0.5 degrees
@@ -202,6 +226,14 @@ class TestSpatialGridList:
 class TestSpatialGridDetail:
     url = "/api/v2/ifcb-spatial-grid/dry4r/"
 
+    def test_annotated(self, api_client, detail_response):
+        detail_response.responses[ANNOTATIONS_INDEX_NAME] = annotated_values_response({"binPid": ["BIN1"]})
+        api_client.get(self.url, dict(DATE_PARAMS, annotated="true"))
+        query = detail_response.searches_for(SUMMARY_INDEX_NAME)[0]["body"]["query"]["bool"]
+        # with the grid square's bounding box
+        assert {"terms": {"binPid": ["BIN1"]}} in query["must"]
+        assert any("geo_bounding_box" in clause for clause in query["must"])
+
     @pytest.fixture
     def detail_response(self, fake_opensearch, target_species):
         karenia = species_result(500, 2, 2)
@@ -260,6 +292,28 @@ class TestSpatialGridDetail:
         assert api_client.get(self.url, DATE_PARAMS).status_code == 404
 
 
+def annotated_values_response(values_by_field):
+    """Fake composite aggregation of the annotations index, records the requests."""
+    requests = []
+
+    def search(body):
+        requests.append(body)
+        composite = body["aggs"]["values"]["composite"]
+        field = composite["sources"][0]["value"]["terms"]["field"]
+        values = sorted(values_by_field.get(field, []))
+        after = composite.get("after", {}).get("value")
+        if after is not None:
+            values = [value for value in values if value > after]
+        page = values[: composite["size"]]
+        result = {"buckets": [{"key": {"value": value}} for value in page]}
+        if page:
+            result["after_key"] = {"value": page[-1]}
+        return {"aggregations": {"values": result}}
+
+    search.requests = requests
+    return search
+
+
 class TestBins:
     @pytest.fixture
     def bin_responses(self, fake_opensearch, target_species, dataset):
@@ -275,6 +329,10 @@ class TestBins:
             # the detail views look up one Bin by pid, and binResult() only
             # returns the images if they're requested
             terms = [clause["term"]["binPid"] for clause in body["query"]["bool"]["must"] if "binPid" in clause.get("term", {})]
+            # the annotated filter
+            for clause in body["query"]["bool"]["must"]:
+                if "binPid" in clause.get("terms", {}):
+                    terms.extend(clause["terms"]["binPid"] or ["(none)"])
             include_images = body["script_fields"]["binResult"]["script"]["params"].get("includeImages")
             results = []
             for item in self.bins:
@@ -516,6 +574,50 @@ class TestBins:
         assert response.status_code == 400
 
 
+    def test_list_annotated(self, api_client, bin_responses):
+        response = annotated_values_response({"binPid": ["BIN1"]})
+        bin_responses.responses[ANNOTATIONS_INDEX_NAME] = response
+
+        data = api_client.get(
+            "/api/v2/ifcb-bins/",
+            dict(DATE_PARAMS, annotated="true", annotation_status="validated", dataset_id="harpswell"),
+        ).json()
+
+        # only the Bins with annotations are requested from the summary index
+        query = bin_responses.searches_for(SUMMARY_INDEX_NAME)[0]["body"]["query"]["bool"]
+        assert {"terms": {"binPid": ["BIN1"]}} in query["must"]
+        assert [feature["id"] for feature in data["features"]] == ["BIN1"]
+        # the annotations use the request's date and dataset filters and status
+        filters = response.requests[0]["query"]["bool"]["filter"]
+        assert {"terms": {"status": ["validated"]}} in filters
+        assert {"terms": {"datasetId": ["harpswell"]}} in filters
+        assert any("sampleTime" in clause.get("range", {}) for clause in filters)
+
+    def test_list_annotated_pages_through_values(self, api_client, bin_responses, monkeypatch):
+        from habhub.ifcb_datasets.api2.views import IfcbBinViewSet
+
+        monkeypatch.setattr(IfcbBinViewSet, "annotated_page_size", 2)
+        response = annotated_values_response({"binPid": ["BIN1", "BIN2", "BIN3"]})
+        bin_responses.responses[ANNOTATIONS_INDEX_NAME] = response
+        api_client.get("/api/v2/ifcb-bins/", dict(DATE_PARAMS, annotated="true"))
+        query = bin_responses.searches_for(SUMMARY_INDEX_NAME)[0]["body"]["query"]["bool"]
+        assert {"terms": {"binPid": ["BIN1", "BIN2", "BIN3"]}} in query["must"]
+
+    def test_list_annotated_without_annotations(self, api_client, bin_responses):
+        bin_responses.responses[ANNOTATIONS_INDEX_NAME] = annotated_values_response({})
+        data = api_client.get("/api/v2/ifcb-bins/", dict(DATE_PARAMS, annotated="true")).json()
+        query = bin_responses.searches_for(SUMMARY_INDEX_NAME)[0]["body"]["query"]["bool"]
+        assert {"terms": {"binPid": []}} in query["must"]
+        assert data["features"] == []
+
+    def test_list_not_annotated_by_default(self, api_client, bin_responses):
+        api_client.get("/api/v2/ifcb-bins/", dict(DATE_PARAMS, annotated="false"))
+        assert not bin_responses.searches_for(ANNOTATIONS_INDEX_NAME)
+
+    def test_list_invalid_annotated(self, api_client, bin_responses):
+        response = api_client.get("/api/v2/ifcb-bins/", dict(DATE_PARAMS, annotated="yes"))
+        assert response.status_code == 400
+
     @pytest.fixture
     def annotations(self, bin_responses):
         def annotation(image_number, status, species, taxon_name, object_id):
@@ -718,6 +820,45 @@ class TestSpeciesScores:
         assert data["results"][0]["Source"]["binPid"] == "BIN1"
 
 
+    def test_list_annotated(self, api_client, fake_opensearch):
+        fake_opensearch.responses[SCORES_INDEX_NAME] = {"hits": {"total": {"value": 0}, "hits": []}}
+        response = annotated_values_response({"imagePid": ["BIN1_00003", "BIN1_00007"]})
+        fake_opensearch.responses[ANNOTATIONS_INDEX_NAME] = response
+
+        result = api_client.get(
+            "/api/v2/ifcb-species-scores/",
+            {"species": "Karenia", "score_gte": "0.9", "annotated": "true"},
+        )
+
+        assert result.status_code == 200
+        query = fake_opensearch.searches_for(SCORES_INDEX_NAME)[0]["body"]["query"]["bool"]
+        assert {"terms": {"imagePid": ["BIN1_00003", "BIN1_00007"]}} in query["must"]
+        # the species and score filters are for the classifier results, not the
+        # annotations: any annotation of an image the models found as Karenia counts
+        filters = response.requests[0]["query"]["bool"]["filter"]
+        assert not any("species" in clause.get("terms", {}) for clause in filters)
+        assert not any("score" in clause.get("range", {}) for clause in filters)
+        assert {"terms": {"status": ["validated", "dubious"]}} in filters
+
+    def test_list_annotated_error(self, api_client, fake_opensearch):
+        def fail(body):
+            raise RuntimeError("Opensearch error")
+
+        fake_opensearch.responses[ANNOTATIONS_INDEX_NAME] = fail
+        result = api_client.get("/api/v2/ifcb-species-scores/", {"annotated": "true"})
+        assert result.status_code == 502
+
+    def test_list_too_many_annotated(self, api_client, fake_opensearch, monkeypatch):
+        from habhub.ifcb_datasets.api2.views import SpeciesScoresIndexViewSet
+
+        monkeypatch.setattr(SpeciesScoresIndexViewSet, "max_annotated_values", 2)
+        fake_opensearch.responses[ANNOTATIONS_INDEX_NAME] = annotated_values_response(
+            {"imagePid": ["A", "B", "C"]}
+        )
+        result = api_client.get("/api/v2/ifcb-species-scores/", {"annotated": "true"})
+        assert result.status_code == 400
+
+
     @pytest.fixture
     def score_documents(self, fake_opensearch):
         # 2 Bins with the same sampleTime for all their images, like real Bins:
@@ -888,6 +1029,17 @@ class TestSpeciesScores:
 
 class TestBinLocations:
     url = "/api/v2/ifcb-bin-locations/"
+
+    def test_annotated(self, api_client, fake_opensearch):
+        fake_opensearch.responses[ANNOTATIONS_INDEX_NAME] = annotated_values_response({"binPid": ["BIN1"]})
+        result = api_client.get(self.url, dict(DATE_PARAMS, annotated="true"))
+        assert result.status_code == 200
+        query = fake_opensearch.searches_for(SUMMARY_INDEX_NAME)[0]["body"]["query"]["bool"]
+        assert {"terms": {"binPid": ["BIN1"]}} in query["must"]
+
+    def test_not_annotated_by_default(self, api_client, fake_opensearch):
+        api_client.get(self.url, DATE_PARAMS)
+        assert not fake_opensearch.searches_for(ANNOTATIONS_INDEX_NAME)
 
     @staticmethod
     def location(tile, lat, lng, bin_count, datasets, start, end):
