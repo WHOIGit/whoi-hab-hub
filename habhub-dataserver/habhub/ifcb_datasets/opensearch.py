@@ -222,8 +222,8 @@ def build_image_fields(species_images):
 # counts for a species if enough of the models run on the Bin classified it as that
 # species with a score >= the species' threshold, set by params.agreement:
 #   any:      at least one model
-#   majority: more than half of the models
-#   strict:   more than 80% of the models
+#   majority: at least half of the models
+#   strict:   at least 80% of the models
 # A single model run on a Bin counts for all three. Images with a tagged label of the
 # species ("t" fields) count too, as their number of cells, the median (rounded
 # down) of the agreeing models' cell counts. The cell concentration is the number
@@ -270,19 +270,21 @@ Map binResult(Map doc, Map params) {
     }
     int modelsRun = modelIds.size();
 
-    // number of models that need to find an image for it to count
+    // number of models that need to find an image for it to count, at least 1:
+    // any: 1, majority: at least half (ceil(N / 2)), strict: at least 80% (ceil(4N / 5))
+    // (Math.max is overloaded, Painless can't pick one)
+    int majorityRequired = modelsRun < 2 ? 1 : (modelsRun + 1) / 2;
+    int strictRequired = modelsRun < 2 ? 1 : (modelsRun * 4 + 4) / 5;
     int modelsRequired = 1;
     if (params.agreement == 'strict') {
-        // more than 80%
-        modelsRequired = modelsRun * 4 / 5 + 1;
+        modelsRequired = strictRequired;
     } else if (params.agreement == 'majority') {
-        // more than half
-        modelsRequired = modelsRun / 2 + 1;
+        modelsRequired = majorityRequired;
     }
     boolean includeImages = params.containsKey('includeImages') && params.includeImages;
     boolean modelCounts = params.containsKey('modelCounts') && params.modelCounts;
     // models needed for each agreement level, for modelCounts
-    int[] levelRequired = new int[] {1, modelsRun / 2 + 1, modelsRun * 4 / 5 + 1};
+    int[] levelRequired = new int[] {1, majorityRequired, strictRequired};
 
     Map speciesResults = new HashMap();
     for (def species : params.species) {

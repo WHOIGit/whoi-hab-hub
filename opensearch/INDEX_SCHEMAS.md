@@ -291,11 +291,13 @@ agreement image by image, for each Bin and target species:
 2. **Count the votes for each image:** the number of models that found it.
 3. **Work out how many votes an image needs.** It depends on the `agreement` param and N, the number of models that processed the Bin (`len(modelIds)`, after any `model_id` filter):
 
-   | `agreement` | Votes needed | N = 1 | N = 3 | N = 5 | N = 6 |
-   |---|---|---|---|---|---|
-   | `any` | 1 | 1 | 1 | 1 | 1 |
-   | `majority` (default) | more than half: ⌊N/2⌋ + 1 | 1 | 2 | 3 | 4 |
-   | `strict` | more than 80%: ⌊4N/5⌋ + 1 | 1 | 3 | 5 | 5 |
+   | `agreement` | Votes needed | N = 1 | N = 2 | N = 3 | N = 4 | N = 5 | N = 6 |
+   |---|---|---|---|---|---|---|---|
+   | `any` | 1 | 1 | 1 | 1 | 1 | 1 | 1 |
+   | `majority` (default) | at least half: ⌈N/2⌉ | 1 | 1 | 2 | 2 | 3 | 3 |
+   | `strict` | at least 80%: ⌈4N/5⌉ | 1 | 2 | 3 | 4 | 4 | 5 |
+
+   Both count ties: with an even number of models, half of them is enough for `majority`, and with 5 models 4 is enough for `strict`.
 
    If only one model processed a Bin, its images count in every mode.
 4. **Calculate the concentration:** `cell concentration = images with enough votes / mlAnalyzed * 1000` cells/L.

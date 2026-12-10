@@ -650,8 +650,8 @@ def snap_to_grid(value, grid_level):
 # an image counts for a species if enough of the ML models run on the Bin classified
 # it as that species, set by the `agreement` param:
 #   any:      at least one model
-#   majority: more than half of the models (default)
-#   strict:   more than 80% of the models
+#   majority: at least half of the models (default)
+#   strict:   at least 80% of the models
 # A single model run on a Bin counts for all three. The cell concentration is the
 # number of images that count / mL analyzed. A model only finds an image if its score
 # is >= the species' TargetSpecies.autoclass_threshold (or the `score_gte` param),

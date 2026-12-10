@@ -85,7 +85,7 @@ AGREEMENT = OpenApiParameter(
     enum=["any", "majority", "strict"], default="majority",
     description=(
         "How many of the classifier models that ran on a Bin must find an image for it "
-        "to count: any = at least 1, majority = more than half, strict = more than 80%. "
+        "to count: any = at least 1, majority = at least half, strict = at least 80%. "
         "A Bin with one model counts for all three. The cell concentration is the number "
         "of images that count / mL analyzed."
     ),
