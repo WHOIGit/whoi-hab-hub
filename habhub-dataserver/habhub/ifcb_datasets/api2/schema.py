@@ -322,7 +322,7 @@ BIN_FEATURE_EXAMPLE = {
         "modelsRequired": 2,
         "speciesFound": ["Karenia"],
         "cellConcentrationData": [
-            {"species": "Karenia", "cellConcentration": 719, "imageCount": 3, "modelsAgreed": 2}
+            {"species": "Karenia", "cellConcentration": 719, "imageCount": 3, "cellCount": 3, "modelsAgreed": 2}
         ],
     },
 }

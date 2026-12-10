@@ -1181,8 +1181,9 @@ class IfcbBinViewSet(BookmarkFiltersMixin, AnnotatedBinsMixin, ModelAgreementMix
         # that found them, then their highest score, so the most certain come first
         return {
             species: [
-                f"{bin_data['binPid']}_{image:05}"
-                for image, _, _ in sorted(
+                f"{bin_data['binPid']}_{item[0]:05}"
+                # [imageNumber, votes, maxBucket, cells]
+                for item in sorted(
                     result["images"], key=lambda item: (-item[1], -item[2], item[0])
                 )
             ]
@@ -1199,6 +1200,8 @@ class IfcbBinViewSet(BookmarkFiltersMixin, AnnotatedBinsMixin, ModelAgreementMix
                 "species": species,
                 "cell_concentration": result["value"],
                 "image_count": result["imageCount"],
+                # images with a tagged label like "_TAG_3cell" count as several cells
+                "cell_count": result["cellCount"],
                 "models_agreed": result["modelsAgreed"],
             }
             if images is not None:
@@ -1394,6 +1397,8 @@ class IfcbBinViewSet(BookmarkFiltersMixin, AnnotatedBinsMixin, ModelAgreementMix
             ),
             # number of images that count, the same as image_count in the detail view
             "image_total": len(images),
+            # cells in those images, an image with a "_TAG_<n>cell" label counts as n
+            "cell_total": result["cellCount"],
             "agreement": options["agreement"],
             "models_agreed": result["modelsAgreed"],
             "models_run": bin_data["modelsRun"],

@@ -17,9 +17,14 @@ pytestmark = pytest.mark.django_db
 DATE_PARAMS = {"start_date": "2026-08-01", "end_date": "2026-08-31"}
 
 
-def species_result(value=0, image_count=0, models_agreed=0, images=None):
-    # binResult() result for a species, images are [imageNumber, votes, maxBucket]
-    result = {"value": value, "imageCount": image_count, "modelsAgreed": models_agreed}
+def species_result(value=0, image_count=0, models_agreed=0, images=None, cell_count=None):
+    # binResult() result for a species, images are [imageNumber, votes, maxBucket, cells]
+    result = {
+        "value": value,
+        "imageCount": image_count,
+        "cellCount": image_count if cell_count is None else cell_count,
+        "modelsAgreed": models_agreed,
+    }
     if images is not None:
         result["images"] = images
     return result
@@ -367,6 +372,7 @@ class TestBins:
             "species": "Karenia",
             "cellConcentration": 719,
             "imageCount": 3,
+            "cellCount": 3,
             "modelsAgreed": 2,
         }
         # images are only requested in the detail view

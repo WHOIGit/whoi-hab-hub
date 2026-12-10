@@ -4,6 +4,7 @@ import h5py
 import numpy
 import requests
 import os
+import re
 import time
 from datetime import datetime
 from pathlib import Path
@@ -105,6 +106,9 @@ def upsert_documents(documents, index_name, os_client):
 # "i" holds each model's images of the target species as doc values, so the model
 # agreement can be checked image by image:
 # {species: {modelId: [imageNumber * 100 + bucket, ...]}}
+# "t" holds each model's images with a tagged label of a target species, ex:
+# "Pseudo-nitzschia_TAG_3cell", under the target species, with the number of cells
+# the label counts as: {species: {modelId: [(imageNumber * 100 + cells) * 100 + bucket, ...]}}
 # Keep in sync with habhub-dataserver ifcb_datasets/opensearch.py
 SUMMARY_INDEX_NAME = "bin-species-summary"
 HISTOGRAM_BUCKET_FACTOR = 1000000
@@ -112,6 +116,33 @@ IMAGE_BUCKET_FACTOR = 100
 # minimum score of the images stored in the "i" fields
 # Keep in sync with habhub-dataserver ifcb_datasets/opensearch.py
 IMAGE_MIN_BUCKET = 50
+# Classifier labels can have tags after the species name, separated by "_TAG_", ex:
+# "Pseudo-nitzschia_TAG_3cell". A tagged label counts as its species when the name
+# before the first tag is a target species, as the number of cells in the tags:
+# "<n>cell" is n cells, "doublet" is 2 and other tags are 1.
+# Keep in sync with habhub-dataserver ifcb_datasets/opensearch.py
+TAG_SEPARATOR = "_TAG_"
+TAG_CELLS_FACTOR = 100
+MAX_TAG_CELLS = TAG_CELLS_FACTOR - 1
+CELL_TAG_RE = re.compile(r"(\d+)cell")
+
+
+def label_species(label):
+    # the species name of a classifier label, without its tags
+    return label.split(TAG_SEPARATOR, 1)[0]
+
+
+def label_cells(label):
+    # the number of cells a classifier label counts as
+    cells = 1
+    for tag in label.split(TAG_SEPARATOR)[1:]:
+        match = CELL_TAG_RE.fullmatch(tag)
+        if match:
+            cells = max(cells, int(match.group(1)))
+        elif tag == "doublet":
+            cells = max(cells, 2)
+    return max(1, min(cells, MAX_TAG_CELLS))
+
 SUMMARY_INDEX_BODY = {
     "settings": {
         "number_of_shards": 1,
@@ -134,6 +165,13 @@ SUMMARY_INDEX_BODY = {
                     "mapping": {"type": "long", "index": False, "doc_values": True},
                 }
             },
+            {
+                "tagged_images": {
+                    "path_match": "t.*",
+                    "match_mapping_type": "long",
+                    "mapping": {"type": "long", "index": False, "doc_values": True},
+                }
+            },
         ],
         "properties": {
             "binPid": {"type": "keyword"},
@@ -147,6 +185,7 @@ SUMMARY_INDEX_BODY = {
             "speciesScores": {"type": "object", "enabled": False},
             "h": {"type": "object"},
             "i": {"type": "object"},
+            "t": {"type": "object"},
         },
     },
 }
@@ -211,14 +250,23 @@ def upsert_bin_summary(documents, metadata_obj, model_id, target_species, os_cli
     }
     # each target species image this model found with a score >= 0.5, with its
     # score bucket
+    # and each image with a tagged label of a target species, ex:
+    # "Pseudo-nitzschia_TAG_3cell", with its number of cells
     image_fields = {}
+    tag_fields = {}
     for document in documents:
         bucket = score_bucket(document["score"])
-        if document["species"] in target_species and bucket >= IMAGE_MIN_BUCKET:
-            image_fields.setdefault(document["species"], []).append(
-                int(document["imageNumber"]) * IMAGE_BUCKET_FACTOR + bucket
+        if bucket < IMAGE_MIN_BUCKET:
+            continue
+        label = document["species"]
+        image = int(document["imageNumber"])
+        if label in target_species:
+            image_fields.setdefault(label, []).append(image * IMAGE_BUCKET_FACTOR + bucket)
+        elif label_species(label) in target_species:
+            tag_fields.setdefault(label_species(label), []).append(
+                (image * TAG_CELLS_FACTOR + label_cells(label)) * IMAGE_BUCKET_FACTOR + bucket
             )
-    for values in image_fields.values():
+    for values in list(image_fields.values()) + list(tag_fields.values()):
         values.sort()
 
     metadata = {
@@ -250,6 +298,7 @@ def upsert_bin_summary(documents, metadata_obj, model_id, target_species, os_cli
                         "speciesScores": scores,
                         "h": histogram_fields,
                         "i": image_fields,
+                        "t": tag_fields,
                     },
                     "metadata": metadata,
                 },
@@ -271,6 +320,10 @@ def upsert_bin_summary(documents, metadata_obj, model_id, target_species, os_cli
                 "i": {
                     species: {model_id: values}
                     for species, values in image_fields.items()
+                },
+                "t": {
+                    species: {model_id: values}
+                    for species, values in tag_fields.items()
                 },
             },
         },

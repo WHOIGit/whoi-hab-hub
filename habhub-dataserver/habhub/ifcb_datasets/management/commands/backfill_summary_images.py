@@ -10,8 +10,12 @@ from habhub.ifcb_datasets.opensearch import (
     IMAGE_MIN_BUCKET,
     SCORES_INDEX_NAME,
     SUMMARY_INDEX_NAME,
+    TAG_SEPARATOR,
     build_image_fields,
+    build_tag_fields,
     create_summary_index,
+    label_cells,
+    label_species,
     score_bucket,
 )
 
@@ -21,9 +25,20 @@ MAX_CHUNK_BYTES = 2 * 1024 * 1024
 CHUNK_SIZE = 200
 
 
-def build_bin_images(os_client, start_time, end_time, species_ids):
+def species_labels_query(species_ids, tags_only=False):
+    # the classifier labels of the species: the species IDs, and their tagged labels
+    # like "Pseudo-nitzschia_TAG_3cell"
+    clauses = [{"prefix": {"species": f"{species}{TAG_SEPARATOR}"}} for species in species_ids]
+    if not tags_only:
+        clauses.append({"terms": {"species": species_ids}})
+    return {"bool": {"should": clauses, "minimum_should_match": 1}}
+
+
+def build_bin_images(os_client, start_time, end_time, species_ids, tags_only=False):
     # read the target species image documents for the Bins sampled in the time range,
-    # return {binPid: {species: {modelId: [(imageNumber, bucket), ...]}}}
+    # return {binPid: {"i": {species: {modelId: [(imageNumber, bucket), ...]}},
+    #                  "t": {species: {modelId: [(imageNumber, cells, bucket), ...]}}}}
+    # Images with a tagged label of a species go in "t", under the species.
     query = {
         "query": {
             "bool": {
@@ -36,7 +51,7 @@ def build_bin_images(os_client, start_time, end_time, species_ids):
                             }
                         }
                     },
-                    {"terms": {"species": species_ids}},
+                    species_labels_query(species_ids, tags_only),
                     # only images that can be stored, matching the score buckets
                     {"range": {"score": {"gte": (IMAGE_MIN_BUCKET - 0.0001) / 100}}},
                 ]
@@ -62,25 +77,42 @@ def build_bin_images(os_client, start_time, end_time, species_ids):
         bucket = score_bucket(fields["score"][0])
         if bucket < IMAGE_MIN_BUCKET:
             continue
-        bin_images.setdefault(fields["binPid"][0], {}).setdefault(
-            fields["species"][0], {}
-        ).setdefault(fields["modelId"][0], []).append(
-            (int(fields["imageNumber"][0]), bucket)
-        )
+        label = fields["species"][0]
+        species = label_species(label)
+        if species not in species_ids:
+            continue
+        image = int(fields["imageNumber"][0])
+        if label == species:
+            field, value = "i", (image, bucket)
+        else:
+            field, value = "t", (image, label_cells(label), bucket)
+        bin_images.setdefault(fields["binPid"][0], {}).setdefault(field, {}).setdefault(
+            species, {}
+        ).setdefault(fields["modelId"][0], []).append(value)
     return bin_images
 
 
+def build_summary_fields(fields):
+    # the "i" and "t" fields of a Bin's images from build_bin_images()
+    summary_fields = {}
+    if "i" in fields:
+        summary_fields["i"] = build_image_fields(fields["i"])
+    if "t" in fields:
+        summary_fields["t"] = build_tag_fields(fields["t"])
+    return summary_fields
+
+
 def update_summary_images(os_client, bin_images):
-    # add the "i" fields to the Bin summary documents
+    # add the "i" and "t" fields to the Bin summary documents
     operations = (
         {
             "_op_type": "update",
             "_index": SUMMARY_INDEX_NAME,
             "_id": bin_pid,
             "retry_on_conflict": 10,
-            "doc": {"i": build_image_fields(species_images)},
+            "doc": build_summary_fields(fields),
         }
-        for bin_pid, species_images in bin_images.items()
+        for bin_pid, fields in bin_images.items()
     )
     return helpers.bulk(
         os_client,
@@ -96,12 +128,13 @@ def update_summary_images(os_client, bin_images):
 
 class Command(BaseCommand):
     # ex: python manage.py backfill_summary_images --start_date=2025-01-01 --end_date=2026-01-01
-    help = "Add the 'i' image doc value fields for the TargetSpecies to 'bin-species-summary' documents from the 'species-scores' index. Args: --start_date and --end_date range in yyyy-mm-dd format, optional --species to backfill these species IDs instead of the TargetSpecies (separate with commas), optional --workers to set the number of months processed in parallel (default 2)"
+    help = "Add the 'i' and 't' image doc value fields for the TargetSpecies to 'bin-species-summary' documents from the 'species-scores' index. Args: --start_date and --end_date range in yyyy-mm-dd format, optional --species to backfill these species IDs instead of the TargetSpecies (separate with commas), optional --tags_only to only backfill the 't' fields of the species' tagged labels (ex: Pseudo-nitzschia_TAG_3cell), optional --workers to set the number of months processed in parallel (default 2)"
 
     def add_arguments(self, parser):
         parser.add_argument("--start_date", type=str, required=True)
         parser.add_argument("--end_date", type=str, required=True)
         parser.add_argument("--species", type=str, default=None)
+        parser.add_argument("--tags_only", action="store_true")
         parser.add_argument("--workers", type=int, default=2)
 
     def handle(self, *args, **options):
@@ -123,7 +156,7 @@ class Command(BaseCommand):
         self.stdout.write(f"Species: {', '.join(species_ids)}")
 
         os_client = connect_opensearch()
-        # adds the "i" mapping to the existing index
+        # adds the "i" and "t" mappings to the existing index
         create_summary_index(os_client)
 
         # month start dates in the range
@@ -137,7 +170,9 @@ class Command(BaseCommand):
             month_end = min((month_start + datetime.timedelta(days=32)).replace(day=1), end_date)
             month_start = max(month_start, start_date)
             bin_images = self.retry(
-                lambda: build_bin_images(os_client, month_start, month_end, species_ids)
+                lambda: build_bin_images(
+                    os_client, month_start, month_end, species_ids, options["tags_only"]
+                )
             )
             updated, errors = self.retry(lambda: update_summary_images(os_client, bin_images))
             missing = len(errors) if isinstance(errors, list) else errors

@@ -19,7 +19,12 @@ from habhub.ifcb_datasets.api2.views import (
     encode_geohash,
     snap_to_grid,
 )
-from habhub.ifcb_datasets.opensearch import build_histogram_fields
+from habhub.ifcb_datasets.opensearch import (
+    build_histogram_fields,
+    build_tag_fields,
+    label_cells,
+    label_species,
+)
 
 
 class TestGeohash:
@@ -54,6 +59,38 @@ class TestHistogramFields:
 
         assert build_histogram_fields(species_scores) == {
             "Karenia": {"modelA": [42000001, 99000012], "modelB": [50000003]}
+        }
+
+
+class TestTaggedLabels:
+    @pytest.mark.parametrize(
+        "label, species, cells",
+        [
+            ("Pseudo-nitzschia", "Pseudo-nitzschia", 1),
+            ("Pseudo-nitzschia_TAG_3cell", "Pseudo-nitzschia", 3),
+            ("Pseudo-nitzschia_TAG_external_parasite", "Pseudo-nitzschia", 1),
+            ("Alexandrium_catenella_TAG_2cell_TAG_chain", "Alexandrium_catenella", 2),
+            ("Alexandrium_catenella_TAG_4cell_TAG_chain", "Alexandrium_catenella", 4),
+            ("Alexandrium_catenella_TAG_doublet", "Alexandrium_catenella", 2),
+            ("Alexandrium_catenella_TAG_chain", "Alexandrium_catenella", 1),
+            ("Margalefidinium_TAG_doublet", "Margalefidinium", 2),
+            ("Karenia_TAG_stress", "Karenia", 1),
+            # the name before the tags, not the genus
+            ("Karenia_brevis_TAG_stress", "Karenia_brevis", 1),
+            # capped so the cells fit in the encoded value
+            ("Pseudo-nitzschia_TAG_250cell", "Pseudo-nitzschia", 99),
+        ],
+    )
+    def test_species_and_cells(self, label, species, cells):
+        assert label_species(label) == species
+        assert label_cells(label) == cells
+
+    def test_encodes_image_cells_and_bucket(self):
+        tag_images = {"Pseudo-nitzschia": {"modelA": [(1234, 3, 87), (12, 2, 50)]}}
+
+        assert build_tag_fields(tag_images) == {
+            # (imageNumber * 100 + cells) * 100 + bucket, sorted by image
+            "Pseudo-nitzschia": {"modelA": [120250, 12340387]}
         }
 
 
