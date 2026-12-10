@@ -96,6 +96,16 @@ AWS_S3_REGION_NAME = env("DJANGO_AWS_S3_REGION_NAME", default=None)
 AWS_S3_CUSTOM_DOMAIN = env("DJANGO_AWS_S3_CUSTOM_DOMAIN", default=None)
 aws_s3_domain = AWS_S3_CUSTOM_DOMAIN or f"{AWS_STORAGE_BUCKET_NAME}.s3.amazonaws.com"
 
+# OPENSEARCH
+# ------------------------------------------------------------------------------
+# The production cluster, with the app's AWS keys, unless the environment sets others
+OPENSEARCH_HOST = env(
+    "OPENSEARCH_HOST",
+    default="search-habhub-production-li4bxtldklbdlnyv6kuav3p4kq.us-east-1.es.amazonaws.com",
+)
+OPENSEARCH_AWS_ACCESS_KEY_ID = env("OPENSEARCH_AWS_ACCESS_KEY_ID", default=AWS_ACCESS_KEY_ID)
+OPENSEARCH_AWS_SECRET_ACCESS_KEY = env("OPENSEARCH_AWS_SECRET_ACCESS_KEY", default=AWS_SECRET_ACCESS_KEY)
+
 
 class StaticRootS3Boto3Storage(S3Boto3Storage):
     location = "static"

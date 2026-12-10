@@ -43,3 +43,19 @@ IFCB_DASHBOARD_THROTTLE_RATE=50
 # ------------------------------------------------------------------------------
 ECOTAXA_USERNAME=
 ECOTAXA_PASSWORD=
+
+# Opensearch
+# ------------------------------------------------------------------------------
+# Required for the v2 API. Use a local cluster (compose-opensearch.yml):
+#   OPENSEARCH_HOST=host.docker.internal, OPENSEARCH_PORT=9200, OPENSEARCH_USE_SSL=False
+# or the production cluster with read-only AWS keys. Don't use keys that can write
+# to production, the sync and backfill commands write to these indexes.
+OPENSEARCH_HOST=
+OPENSEARCH_PORT=443
+OPENSEARCH_USE_SSL=True
+OPENSEARCH_AWS_ACCESS_KEY_ID=
+OPENSEARCH_AWS_SECRET_ACCESS_KEY=
+# Index names, default to the production names
+# OPENSEARCH_SCORES_INDEX=species-scores
+# OPENSEARCH_SUMMARY_INDEX=bin-species-summary
+# OPENSEARCH_ANNOTATIONS_INDEX=ecotaxa-annotations

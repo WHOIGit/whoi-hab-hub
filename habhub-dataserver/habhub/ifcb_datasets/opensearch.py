@@ -2,7 +2,10 @@
 # Written by the "ingest-class-scores-sqs" Lambda, keep the mappings in sync with
 # aws-pipeline/lambdas/ingest-class-scores-sqs/app.py
 # See opensearch/INDEX_SCHEMAS.md for examples.
-SCORES_INDEX_NAME = "species-scores"
+# The index names are set by the OPENSEARCH_*_INDEX settings.
+from django.conf import settings
+
+SCORES_INDEX_NAME = settings.OPENSEARCH_SCORES_INDEX
 
 # Per-Bin summary index. One document per Bin (_id = binPid).
 # "speciesCounts" holds the number of images classified as each species by each
@@ -20,7 +23,7 @@ SCORES_INDEX_NAME = "species-scores"
 # Only TargetSpecies have "i" fields, the ingest Lambda gets them from the HABhub API.
 # Only images with a score >= IMAGE_MIN_SCORE are stored, to keep the fields small for
 # common species, so the API can't apply a lower score threshold.
-SUMMARY_INDEX_NAME = "bin-species-summary"
+SUMMARY_INDEX_NAME = settings.OPENSEARCH_SUMMARY_INDEX
 HISTOGRAM_BUCKET_FACTOR = 1000000
 IMAGE_BUCKET_FACTOR = 100
 # minimum score of the images stored in the "i" fields, and its score bucket
@@ -74,7 +77,7 @@ SUMMARY_INDEX_BODY = {
 # imagePid/binPid. Only validated and dubious objects are stored, "status" says which.
 # "species" is the TargetSpecies the EcoTaxa category is mapped to (EcotaxaTaxon in
 # the HABhub admin), null for categories that aren't a TargetSpecies.
-ANNOTATIONS_INDEX_NAME = "ecotaxa-annotations"
+ANNOTATIONS_INDEX_NAME = settings.OPENSEARCH_ANNOTATIONS_INDEX
 ANNOTATION_VALIDATED = "validated"
 ANNOTATION_DUBIOUS = "dubious"
 ANNOTATION_STATUSES = (ANNOTATION_VALIDATED, ANNOTATION_DUBIOUS)

@@ -406,11 +406,18 @@ BINS_SCHEMA = extend_schema_view(
                 "species", OpenApiTypes.STR, QUERY, required=True,
                 description="TargetSpecies ID or display name.",
             ),
+            OpenApiParameter(
+                "limit", OpenApiTypes.STR, QUERY,
+                description=(
+                    "Max number of images to return, a positive number or \"all\". "
+                    "The most certain images come first. Default: 50."
+                ),
+            ),
             AGREEMENT, SCORE_GTE, MODEL_ID, ANNOTATION_STATUS,
         ],
         responses={
             200: json_response("The Bin and its image links."),
-            400: OpenApiResponse(OpenApiTypes.OBJECT, description="Unknown species."),
+            400: OpenApiResponse(OpenApiTypes.OBJECT, description="Unknown species or invalid limit."),
             404: OpenApiResponse(OpenApiTypes.OBJECT, description="Bin not found."),
         },
     ),

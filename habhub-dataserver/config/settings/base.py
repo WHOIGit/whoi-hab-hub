@@ -392,6 +392,26 @@ ECOTAXA_API_URL = env("ECOTAXA_API_URL", default="https://ecotaxa.obs-vlfr.fr/ap
 ECOTAXA_USERNAME = env("ECOTAXA_USERNAME", default="")
 ECOTAXA_PASSWORD = env("ECOTAXA_PASSWORD", default="")
 
+# OPENSEARCH
+# ------------------------------------------------------------------------------
+# The cluster the v2 API reads, and the EcoTaxa sync and backfill commands write.
+# There's no default host, each environment names its own cluster so a local setup
+# can't reach production by accident. production.py defaults to the production
+# cluster.
+OPENSEARCH_HOST = env("OPENSEARCH_HOST", default="")
+OPENSEARCH_PORT = env.int("OPENSEARCH_PORT", default=443)
+OPENSEARCH_USE_SSL = env.bool("OPENSEARCH_USE_SSL", default=True)
+# AWS signed requests, for an Amazon OpenSearch Service domain. Leave the keys
+# blank for a cluster without auth, like the compose-opensearch.yml one. Local
+# setups shouldn't use keys that can write to the production indexes.
+OPENSEARCH_AWS_REGION = env("OPENSEARCH_AWS_REGION", default="us-east-1")
+OPENSEARCH_AWS_ACCESS_KEY_ID = env("OPENSEARCH_AWS_ACCESS_KEY_ID", default="")
+OPENSEARCH_AWS_SECRET_ACCESS_KEY = env("OPENSEARCH_AWS_SECRET_ACCESS_KEY", default="")
+# Index names, see habhub/ifcb_datasets/opensearch.py
+OPENSEARCH_SCORES_INDEX = env("OPENSEARCH_SCORES_INDEX", default="species-scores")
+OPENSEARCH_SUMMARY_INDEX = env("OPENSEARCH_SUMMARY_INDEX", default="bin-species-summary")
+OPENSEARCH_ANNOTATIONS_INDEX = env("OPENSEARCH_ANNOTATIONS_INDEX", default="ecotaxa-annotations")
+
 # Summernote config
 SUMMERNOTE_THEME = "bs4"
 SUMMERNOTE_CONFIG = {

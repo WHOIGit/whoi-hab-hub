@@ -86,3 +86,13 @@ INSTALLED_APPS += ["django_extensions"]  # noqa F405
 
 # Your stuff...
 # ------------------------------------------------------------------------------
+
+# CELERY
+# ------------------------------------------------------------------------------
+# The EcoTaxa sync writes to the annotations index, run it by hand with
+# "manage.py sync_ecotaxa_annotations" instead
+CELERY_BEAT_SCHEDULE = {  # noqa F405
+    name: task
+    for name, task in CELERY_BEAT_SCHEDULE.items()  # noqa F405
+    if name != "sync_ecotaxa_annotations_task"
+}

@@ -17,6 +17,7 @@ from django.utils import timezone
 from opensearchpy import helpers
 
 from habhub.core.models import TargetSpecies
+from .api.cache_utils import clear_v2_annotation_cache
 from .models import EcotaxaProject, EcotaxaTaxon
 from .opensearch import (
     ANNOTATIONS_INDEX_NAME,
@@ -293,6 +294,7 @@ def sync_project(project, client, os_client, dry_run=False):
     project.skipped_count = skipped
     project.last_error = ""
     project.save()
+    clear_v2_annotation_cache()
     logger.info("Synced %s EcoTaxa annotations for project %s, skipped %s", len(objects), project.project_id, skipped)
     return len(objects)
 

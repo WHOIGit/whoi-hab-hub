@@ -104,6 +104,13 @@ def written(monkeypatch):
 
 
 @pytest.fixture
+def cache_clears(monkeypatch):
+    clears = []
+    monkeypatch.setattr(ecotaxa, "clear_v2_annotation_cache", lambda: clears.append(True))
+    return clears
+
+
+@pytest.fixture
 def project(db):
     # added by the migration
     return EcotaxaProject.objects.get(project_id=20740)
@@ -126,7 +133,7 @@ def test_match_target_species(target_species):
     assert ecotaxa.match_target_species(GUINARDIA["lineage"], target_species) is None
 
 
-def test_sync(project, target_species, written):
+def test_sync(project, target_species, written, cache_clears):
     client = FakeEcotaxa(
         {
             "V": [
@@ -181,9 +188,11 @@ def test_sync(project, target_species, written):
     # the categories are saved with the matched species
     assert EcotaxaTaxon.objects.get(taxon_id=31576).target_species.species_id == "Karenia"
     assert EcotaxaTaxon.objects.get(taxon_id=56065).target_species is None
+    # the cached API responses with annotations are cleared
+    assert cache_clears == [True]
 
 
-def test_sync_keeps_category_changes(project, target_species, written):
+def test_sync_keeps_category_changes(project, target_species, written, cache_clears):
     # a category added by hand for the Guinardia genus maps its children
     pseudo_nitzschia = next(species for species in target_species if species.species_id == "Pseudo-nitzschia")
     EcotaxaTaxon.objects.create(taxon_id=56000, name="Guinardia", target_species=pseudo_nitzschia)
@@ -211,7 +220,7 @@ def test_sync_keeps_category_changes(project, target_species, written):
     assert client.taxa_requests == [{56065}]
 
 
-def test_failed_sync_keeps_old_annotations(project, written):
+def test_failed_sync_keeps_old_annotations(project, written, cache_clears):
     class FailingEcotaxa(FakeEcotaxa):
         def query_objects(self, *args):
             raise RuntimeError("EcoTaxa is down")
@@ -220,16 +229,17 @@ def test_failed_sync_keeps_old_annotations(project, written):
     assert ecotaxa.sync_projects(client=FailingEcotaxa({}, []), os_client=os_client) == {20740: None}
 
     assert not os_client.deletes
+    assert not cache_clears
     project.refresh_from_db()
     assert project.last_error == "EcoTaxa is down"
 
 
-def test_inactive_projects_are_skipped(project, written):
+def test_inactive_projects_are_skipped(project, written, cache_clears):
     EcotaxaProject.objects.update(active=False)
     assert ecotaxa.sync_projects(client=FakeEcotaxa({}, []), os_client=FakeOpenSearch({})) == {}
 
 
-def test_dry_run(project, target_species, written):
+def test_dry_run(project, target_species, written, cache_clears):
     client = FakeEcotaxa(
         {
             "V": [ecotaxa_object(1, "D20241120T164038_IFCB193_05063", 31576)],
@@ -254,5 +264,19 @@ def test_dry_run(project, target_species, written):
     assert not written
     assert not os_client.indices.created
     assert not os_client.deletes
+    assert not cache_clears
     project.refresh_from_db()
     assert project.last_synced is None
+
+
+def test_clear_v2_annotation_cache(monkeypatch):
+    from habhub.ifcb_datasets.api import cache_utils
+
+    patterns = []
+    monkeypatch.setattr(cache_utils.cache, "delete_pattern", patterns.append, raising=False)
+    cache_utils.clear_v2_annotation_cache()
+    assert patterns == [
+        "*/api/v2/ifcb-spatial-grid/*",
+        "*/api/v2/ifcb-bins/*",
+        "*/api/v2/ifcb-bin-locations/*",
+    ]

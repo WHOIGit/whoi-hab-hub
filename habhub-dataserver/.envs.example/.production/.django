@@ -57,3 +57,10 @@ IFCB_DASHBOARD_THROTTLE_RATE=50
 # ------------------------------------------------------------------------------
 ECOTAXA_USERNAME=
 ECOTAXA_PASSWORD=
+
+# Opensearch
+# ------------------------------------------------------------------------------
+# Optional, default to the production cluster and the DJANGO_AWS_* keys
+# OPENSEARCH_HOST=
+# OPENSEARCH_AWS_ACCESS_KEY_ID=
+# OPENSEARCH_AWS_SECRET_ACCESS_KEY=

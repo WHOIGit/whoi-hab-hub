@@ -537,14 +537,35 @@ class TestBins:
         assert data["modelsAgreed"] == 2
 
     def test_species_images_limit(self, api_client, bin_responses):
-        images = [[n, 1, 99] for n in range(35)]
+        images = [[n, 1, 99] for n in range(55)]
         karenia = self.bins[0]["fields"]["binResult"][0]["species"]["Karenia"]
-        karenia.update(species_result(8393, 35, 1, images=images))
+        karenia.update(species_result(8393, 55, 1, images=images))
 
         data = api_client.get("/api/v2/ifcb-bins/BIN1/get_species_images/", {"species": "Karenia"}).json()
 
-        assert len(data["images"]) == 30
-        assert data["imageTotal"] == 35
+        # 50 images by default
+        assert len(data["images"]) == 50
+        assert data["imageTotal"] == 55
+
+        data = api_client.get(
+            "/api/v2/ifcb-bins/BIN1/get_species_images/", {"species": "Karenia", "limit": "all"}
+        ).json()
+        assert len(data["images"]) == 55
+        data = api_client.get(
+            "/api/v2/ifcb-bins/BIN1/get_species_images/", {"species": "Karenia", "limit": 5}
+        ).json()
+        # the most certain images first
+        assert [image.rsplit("_", 1)[1] for image in data["images"]] == [
+            "00000.png", "00001.png", "00002.png", "00003.png", "00004.png"
+        ]
+
+    @pytest.mark.parametrize("limit", ["0", "-1", "abc", "1.5"])
+    def test_species_images_invalid_limit(self, api_client, bin_responses, limit):
+        response = api_client.get(
+            "/api/v2/ifcb-bins/BIN1/get_species_images/", {"species": "Karenia", "limit": limit}
+        )
+        assert response.status_code == 400
+        assert "limit" in response.json()
 
     def test_species_images_default_dashboard(self, api_client, bin_responses):
         # BIN2's Dataset isn't in the HABhub database

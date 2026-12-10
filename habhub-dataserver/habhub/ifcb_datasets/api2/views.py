@@ -1,15 +1,16 @@
 import datetime
-import environ
 import hashlib
 import json
 import urllib.parse
 from dateutil.relativedelta import relativedelta
 from collections import OrderedDict
 from functools import cached_property
-from opensearchpy import OpenSearch, RequestsHttpConnection, AWSV4SignerAuth, helpers
+from opensearchpy import OpenSearch, RequestsHttpConnection, helpers
 from requests_aws4auth import AWS4Auth
 
+from django.conf import settings
 from django.contrib.gis.geos import Point
+from django.core.exceptions import ImproperlyConfigured
 from django.core.cache import cache
 from django.db.models import Q
 from django.urls import reverse
@@ -35,6 +36,7 @@ from ..opensearch import (
     ANNOTATIONS_INDEX_NAME,
     ANNOTATION_STATUSES,
     IMAGE_MIN_SCORE,
+    SCORES_INDEX_NAME,
     SUMMARY_INDEX_NAME,
     BIN_RESULT_SCRIPT,
     GRID_INIT_SCRIPT,
@@ -45,46 +47,34 @@ from ..opensearch import (
 from habhub.core.constants import API_URL
 from habhub.core.models import MapBookmark, TargetSpecies, Metric
 
-env = environ.Env()
-
-AWS_ACCESS_KEY_ID = env("DJANGO_AWS_ACCESS_KEY_ID")
-AWS_SECRET_ACCESS_KEY = env("DJANGO_AWS_SECRET_ACCESS_KEY")
-
 
 def connect_opensearch():
-    # Connect to OS for indexing
-    host = "search-habhub-production-li4bxtldklbdlnyv6kuav3p4kq.us-east-1.es.amazonaws.com"  # cluster endpoint, for example: my-test-domain.us-east-1.es.amazonaws.com
-    region = "us-east-1"
-    service = "es"
-    awsauth = AWS4Auth(AWS_ACCESS_KEY_ID, AWS_SECRET_ACCESS_KEY, region, service)
-
-    try:
-        os_client = OpenSearch(
-            hosts=[{"host": host, "port": 443}],
-            http_auth=awsauth,
-            use_ssl=True,
-            verify_certs=True,
-            connection_class=RequestsHttpConnection,
-            pool_maxsize=20,
-            timeout=20,
-            # gzip requests/responses, the spatial grid responses are several MB
-            http_compress=True,
-        )
-        print("Connect to OS", os_client)
-        info = os_client.info()
-        print(os_client.info())
-        print(f"Welcome to {info['version']['number']}!")
-
-    except Exception as err:
-        print("Connection error", err)
-        return Response(
-            {
-                "statusCode": 400,
-                "body": "Error Connecting",
-            }
+    # Connect to the OPENSEARCH_HOST cluster. Requests are signed with the
+    # OPENSEARCH_AWS_* keys when they're set, see config/settings/base.py
+    if not settings.OPENSEARCH_HOST:
+        raise ImproperlyConfigured("Set OPENSEARCH_HOST in the environment")
+    awsauth = None
+    if settings.OPENSEARCH_AWS_ACCESS_KEY_ID:
+        awsauth = AWS4Auth(
+            settings.OPENSEARCH_AWS_ACCESS_KEY_ID,
+            settings.OPENSEARCH_AWS_SECRET_ACCESS_KEY,
+            settings.OPENSEARCH_AWS_REGION,
+            "es",
         )
 
-    return os_client
+    # Creating the client doesn't make a request, connection and permission
+    # errors are raised by the first search and handled by the views
+    return OpenSearch(
+        hosts=[{"host": settings.OPENSEARCH_HOST, "port": settings.OPENSEARCH_PORT}],
+        http_auth=awsauth,
+        use_ssl=settings.OPENSEARCH_USE_SSL,
+        verify_certs=True,
+        connection_class=RequestsHttpConnection,
+        pool_maxsize=20,
+        timeout=20,
+        # gzip requests/responses, the spatial grid responses are several MB
+        http_compress=True,
+    )
 
 
 def bookmark_query_params(bookmark):
@@ -305,7 +295,7 @@ class SpeciesScoresIndexViewSet(BookmarkFiltersMixin, ScoresFiltersMixin, Annota
     # have thousands of documents with the same sampleTime, one per image per model.
     # The cursor params are the sort values of the last ("search_after") or first
     # ("search_before") document of the current page, comma separated.
-    index_name = "species-scores"
+    index_name = SCORES_INDEX_NAME
     # the cursors select a page too
     page_params = ("page", "page_size", "search_after", "search_before")
     # model agreement only applies to the Bin results, this returns every model's
@@ -435,7 +425,7 @@ class SpeciesScoresIndexViewSet(BookmarkFiltersMixin, ScoresFiltersMixin, Annota
 class IfcbFixedMetricsViewSet(ScoresFiltersMixin, viewsets.ViewSet):
     def list(self, request):
         os_client = connect_opensearch()
-        index_name = "species-scores"
+        index_name = SCORES_INDEX_NAME
 
         # validate we have a dataset and species
         dataset_id = self.request.query_params.get("dataset_id", None)
@@ -1155,8 +1145,9 @@ class IfcbBinViewSet(BookmarkFiltersMixin, AnnotatedBinsMixin, ModelAgreementMix
     # the list view returns every Bin, so default to a shorter range than the
     # other views if the start_date param isn't set
     default_date_range = relativedelta(months=1)
-    # max number of images returned by get_species_images, same as v1
-    images_limit = 30
+    # default max number of images returned by get_species_images. The "limit"
+    # param changes it, "all" returns every image
+    images_limit = 50
 
     def is_paginated(self):
         return self.bookmark is not None or any(
@@ -1327,6 +1318,17 @@ class IfcbBinViewSet(BookmarkFiltersMixin, AnnotatedBinsMixin, ModelAgreementMix
         cache.set(cache_key, feature, self.cache_timeout)
         return Response(feature)
 
+    def get_images_limit(self):
+        # the get_species_images "limit" param, None for all the images
+        limit = self.request.query_params.get("limit")
+        if limit is None:
+            return self.images_limit
+        if limit == "all":
+            return None
+        if not limit.isdigit() or int(limit) < 1:
+            raise ValidationError({"limit": 'Must be a positive number or "all"'})
+        return int(limit)
+
     @action(detail=True, methods=["get"])
     def get_species_images(self, request, pk=None):
         # links to the images of one species in the Bin, same format as v1.
@@ -1342,6 +1344,7 @@ class IfcbBinViewSet(BookmarkFiltersMixin, AnnotatedBinsMixin, ModelAgreementMix
             )
 
         self.get_annotation_statuses()
+        limit = self.get_images_limit()
         cache_key = create_cache_key(request, pk)
         cached_data = cache.get(cache_key)
         if cached_data:
@@ -1382,12 +1385,12 @@ class IfcbBinViewSet(BookmarkFiltersMixin, AnnotatedBinsMixin, ModelAgreementMix
             "species": species.display_name,
             "images": [
                 f"{dashboard_url}/{bin_data['datasetId']}/{image_pid}.png"
-                for image_pid in images[: self.images_limit]
+                for image_pid in images[:limit]
             ],
             # EcoTaxa annotations of the returned images, in the same order. Images
             # without an annotation are left out, None if they couldn't be fetched
             "annotations": self.try_fetch_annotations(
-                bin_data["binPid"], image_pids=images[: self.images_limit]
+                bin_data["binPid"], image_pids=images[:limit]
             ),
             # number of images that count, the same as image_count in the detail view
             "image_total": len(images),
