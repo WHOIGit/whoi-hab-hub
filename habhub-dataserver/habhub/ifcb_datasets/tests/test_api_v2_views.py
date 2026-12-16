@@ -354,6 +354,77 @@ class TestSpatialGridDetail:
         assert box["bottom_left"] == pytest.approx([-70.25, 43.75], abs=0.001)
         assert box["top_right"] == pytest.approx([-69.75, 44.25], abs=0.001)
 
+    def add_model_counts(self, detail_response):
+        # binResult() with modelCounts for every species
+        for hit in detail_response.responses[SUMMARY_INDEX_NAME]["hits"]["hits"]:
+            for result in hit["fields"]["binResult"][0]["species"].values():
+                result["modelCounts"] = [["modelA", 2, 3], ["modelB", 1, 1]]
+                result["agreementCounts"] = {"any": [2, 3], "majority": [1, 1], "strict": [0, 0]}
+
+    def test_model_counts(self, api_client, detail_response):
+        self.add_model_counts(detail_response)
+
+        response = api_client.get(self.url, dict(DATE_PARAMS, model_counts="true"))
+
+        assert response.status_code == 200
+        search = detail_response.searches_for(SUMMARY_INDEX_NAME)[0]
+        assert script_field_params(search)["modelCounts"] is True
+        point = response.json()["properties"]["timeseriesData"][0]["data"][0]
+        assert point["modelCounts"] == [
+            {"modelId": "modelA", "imageCount": 2, "cellCount": 3},
+            {"modelId": "modelB", "imageCount": 1, "cellCount": 1},
+        ]
+        assert point["agreementCounts"]["majority"] == {"imageCount": 1, "cellCount": 1}
+
+    def test_no_model_counts_by_default(self, api_client, detail_response):
+        response = api_client.get(self.url, DATE_PARAMS)
+        assert "modelCounts" not in script_field_params(detail_response.searches_for(SUMMARY_INDEX_NAME)[0])
+        assert "modelCounts" not in response.json()["properties"]["timeseriesData"][0]["data"][0]
+
+    def test_invalid_model_counts(self, api_client, detail_response):
+        assert api_client.get(self.url, dict(DATE_PARAMS, model_counts="yes")).status_code == 400
+
+    def test_csv(self, api_client, detail_response, dataset):
+        self.add_model_counts(detail_response)
+
+        response = api_client.get(self.url, dict(DATE_PARAMS, format="csv", model_counts="true"))
+
+        assert response.status_code == 200
+        assert response["Content-Type"].startswith("text/csv")
+        rows = list(csv.DictReader(io.StringIO(response.content.decode())))
+        # the square's Bins, oldest first, BIN3 is in another square
+        assert [row["bin"] for row in rows] == ["BIN1", "BIN2"]
+        assert rows[0]["sample_time"] == "2026-08-10T12:00:00Z"
+        assert rows[0]["latitude"] == "43.9"
+        assert rows[0]["longitude"] == "-70.1"
+        assert rows[0]["Karenia cell_concentration"] == "500"
+        assert rows[0]["Karenia image_count"] == "2"
+        assert rows[0]["Karenia models_agreed"] == "2"
+        assert rows[0]["Karenia modelA image_count"] == "2"
+        assert rows[0]["Karenia majority cell_count"] == "1"
+        assert rows[1]["Pseudo-nitzschia cell_concentration"] == "0"
+
+    def test_csv_annotated(self, api_client, detail_response):
+        detail_response.responses[ANNOTATIONS_INDEX_NAME] = annotated_species_response([("BIN1", "Karenia")])
+        bins = detail_response.responses[SUMMARY_INDEX_NAME]["hits"]["hits"]
+        for hit in bins:
+            del hit["fields"]["binResult"][0]["species"]["Pseudo-nitzschia"]
+
+        response = api_client.get(self.url, dict(DATE_PARAMS, format="csv", annotated="true"))
+
+        rows = list(csv.DictReader(io.StringIO(response.content.decode())))
+        assert "Pseudo-nitzschia cell_concentration" not in rows[0]
+        assert rows[0]["Karenia cell_concentration"] == "500"
+
+    def test_csv_not_found(self, api_client, fake_opensearch, target_species):
+        response = api_client.get(self.url, dict(DATE_PARAMS, format="csv"))
+        assert response.status_code == 404
+
+    def test_list_has_no_csv(self, api_client, fake_opensearch, target_species):
+        response = api_client.get("/api/v2/ifcb-spatial-grid/", dict(DATE_PARAMS, format="csv"))
+        assert response.status_code == 404
+        assert not fake_opensearch.searches_for(SUMMARY_INDEX_NAME)
+
     def test_invalid_geohash(self, api_client, detail_response):
         assert api_client.get("/api/v2/ifcb-spatial-grid/ab!!c/", DATE_PARAMS).status_code == 404
 

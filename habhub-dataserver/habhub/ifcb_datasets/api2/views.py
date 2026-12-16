@@ -949,13 +949,113 @@ class AnnotatedBinsMixin(AnnotationsMixin):
         return params
 
 
+# Bin results as GeoJSON Features with each species' cell concentration, shared by
+# the ifcb-bins views and the spatial grid detail view. format=csv returns the Bins
+# as CSV (BinsCSVRenderer), and model_counts=true adds each model's counts and the
+# counts for each agreement level to the species results. Goes before
+# ModelAgreementMixin in the bases.
+class BinFeaturesMixin:
+    renderer_classes = [*api_settings.DEFAULT_RENDERER_CLASSES, BinsCSVRenderer]
+
+    def get_options(self, filter_species=True):
+        options = super().get_options(filter_species)
+        # model_counts=true adds each model's counts and the counts for each
+        # agreement level to the species results
+        param = self.query_params.get("model_counts", "false")
+        if param not in ("true", "false"):
+            raise ValidationError({"model_counts": "Use true or false"})
+        options["model_counts"] = param == "true"
+        return options
+
+    def is_csv(self):
+        renderer = getattr(self.request, "accepted_renderer", None)
+        return getattr(renderer, "format", None) == BinsCSVRenderer.format
+
+    def get_datasets(self):
+        # HABhub Datasets by IFCB Dashboard ID
+        return {dataset.dashboard_id_name: dataset for dataset in Dataset.objects.all()}
+
+    @staticmethod
+    def format_model_counts(result):
+        # binResult() modelCounts/agreementCounts of a species. Lists instead of
+        # dicts so the camelCase renderer doesn't change the model IDs
+        return {
+            "model_counts": [
+                {"model_id": model, "image_count": image_count, "cell_count": cell_count}
+                for model, image_count, cell_count in result["modelCounts"]
+            ],
+            "agreement_counts": {
+                level: {"image_count": counts[0], "cell_count": counts[1]}
+                for level, counts in result["agreementCounts"].items()
+            },
+        }
+
+    def build_feature(self, bin_data, options, datasets, images=None):
+        # GeoJSON Feature for a Bin, image_numbers are only included in the detail view
+        dataset = datasets.get(bin_data["datasetId"])
+        cell_concentration_data = []
+        for species in options["species_ids"]:
+            result = bin_data["species"].get(species)
+            # with "annotated=true", the species the Bin isn't annotated as
+            if result is None:
+                continue
+            species_data = {
+                "species": species,
+                "cell_concentration": result["value"],
+                "image_count": result["imageCount"],
+                # images with a tagged label like "_TAG_3cell" count as several cells
+                "cell_count": result["cellCount"],
+                "models_agreed": result["modelsAgreed"],
+            }
+            if "modelCounts" in result:
+                species_data.update(self.format_model_counts(result))
+            if images is not None:
+                species_data["image_numbers"] = images.get(species, [])
+            cell_concentration_data.append(species_data)
+
+        feature = OrderedDict()
+        feature["id"] = bin_data["binPid"]
+        # required type attribute
+        # must be "Feature" according to GeoJSON spec
+        feature["type"] = "Feature"
+        lng, lat = bin_data["point"]
+        feature["geometry"] = GeometryField().to_representation(
+            Point(lng, lat, srid=4326)
+        )
+        properties = OrderedDict()
+        properties["pid"] = bin_data["binPid"]
+        # HABhub Dataset id like v1, None if the Dataset isn't in the HABhub database
+        properties["dataset"] = dataset.id if dataset else None
+        properties["dataset_id"] = bin_data["datasetId"]
+        properties["sample_time"] = bin_data["sampleTime"]
+        properties["ml_analyzed"] = bin_data["mlAnalyzed"]
+        properties["model_ids"] = bin_data["modelIds"]
+        properties["models_run"] = bin_data["modelsRun"]
+        properties["models_required"] = bin_data["modelsRequired"]
+        properties["species_found"] = [
+            data["species"] for data in cell_concentration_data if data["cell_concentration"]
+        ]
+        properties["cell_concentration_data"] = cell_concentration_data
+        feature["properties"] = properties
+        return feature
+
+
 # API view to return spatial grid of species cell concentrations from AWS Opensearch.
 # Matches the response format of the v1 "ifcb-spatial-grid" endpoint, with the model
 # agreement options from ModelAgreementMixin. The list view aggregates the Bins into
 # grid squares in Opensearch, the detail view gets each Bin in the grid square.
+# The detail view takes the BinFeaturesMixin "model_counts" param, and "format=csv"
+# returns the grid square's Bins in the same CSV format as the ifcb-bins list.
 @SPATIAL_GRID_SCHEMA
-class IfcbSpatialGridViewSet(AnnotatedBinsMixin, ModelAgreementMixin, viewsets.ViewSet):
+class IfcbSpatialGridViewSet(BinFeaturesMixin, AnnotatedBinsMixin, ModelAgreementMixin, viewsets.ViewSet):
     default_grid_level = 0.5
+
+    def get_renderers(self):
+        # CSV is one row per Bin, only the detail view has the Bins
+        renderers = super().get_renderers()
+        if self.action == "list":
+            renderers = [renderer for renderer in renderers if not isinstance(renderer, BinsCSVRenderer)]
+        return renderers
 
     def get_options(self, filter_species=True):
         options = super().get_options(filter_species)
@@ -1153,6 +1253,22 @@ class IfcbSpatialGridViewSet(AnnotatedBinsMixin, ModelAgreementMixin, viewsets.V
         if not bins:
             return not_found
 
+        if self.is_csv():
+            # the grid square's Bins in the ifcb-bins list format, oldest first
+            datasets = self.get_datasets()
+            geojson = OrderedDict()
+            geojson["type"] = "FeatureCollection"
+            geojson["metadata"] = OrderedDict(
+                grid_square=pk,
+                agreement=options["agreement"],
+                score_thresholds=self.format_score_thresholds(options),
+            )
+            geojson["features"] = [
+                self.build_feature(bin_data, options, datasets) for bin_data in bins
+            ]
+            cache.set(cache_key, geojson, self.cache_timeout)
+            return Response(geojson)
+
         timeseries_data = [
             {
                 "species": species,
@@ -1176,8 +1292,7 @@ class IfcbSpatialGridViewSet(AnnotatedBinsMixin, ModelAgreementMixin, viewsets.V
                 # with "annotated=true", Bins not annotated as the species
                 if result is None:
                     continue
-                species_item["data"].append(
-                    {
+                point = {
                         "sample_time": date_str,
                         "bin_pid": bin_data["binPid"],
                         "latitude": bin_lat,
@@ -1197,7 +1312,9 @@ class IfcbSpatialGridViewSet(AnnotatedBinsMixin, ModelAgreementMixin, viewsets.V
                         "models_run": bin_data["modelsRun"],
                         "models_required": bin_data["modelsRequired"],
                     }
-                )
+                if "modelCounts" in result:
+                    point.update(self.format_model_counts(result))
+                species_item["data"].append(point)
 
         # build the GeoJSON response
         geojson = OrderedDict()
@@ -1234,7 +1351,7 @@ DEFAULT_DASHBOARD_URL = "https://habon-ifcb.whoi.edu"
 # Other query params override the bookmark's. Pass "page" and/or "page_size" to
 # paginate the list, lists for a bookmark are always paginated.
 @BINS_SCHEMA
-class IfcbBinViewSet(BookmarkFiltersMixin, AnnotatedBinsMixin, ModelAgreementMixin, viewsets.ViewSet):
+class IfcbBinViewSet(BookmarkFiltersMixin, BinFeaturesMixin, AnnotatedBinsMixin, ModelAgreementMixin, viewsets.ViewSet):
     # Bin pids are the lookup value
     lookup_value_regex = "[^/]+"
     # the list view returns every Bin, so default to a shorter range than the
@@ -1243,23 +1360,6 @@ class IfcbBinViewSet(BookmarkFiltersMixin, AnnotatedBinsMixin, ModelAgreementMix
     # default max number of images returned by get_species_images. The "limit"
     # param changes it, "all" returns every image
     images_limit = 50
-    # format=csv returns the list as CSV
-    renderer_classes = [*api_settings.DEFAULT_RENDERER_CLASSES, BinsCSVRenderer]
-
-    def get_options(self, filter_species=True):
-        options = super().get_options(filter_species)
-        # model_counts=true adds each model's counts and the counts for each
-        # agreement level to the species results
-        param = self.query_params.get("model_counts", "false")
-        if param not in ("true", "false"):
-            raise ValidationError({"model_counts": "Use true or false"})
-        options["model_counts"] = param == "true"
-        return options
-
-    def is_csv(self):
-        renderer = getattr(self.request, "accepted_renderer", None)
-        return getattr(renderer, "format", None) == BinsCSVRenderer.format
-
     def is_paginated(self):
         return self.bookmark is not None or any(
             param in self.request.query_params for param in self.page_params
@@ -1272,10 +1372,6 @@ class IfcbBinViewSet(BookmarkFiltersMixin, AnnotatedBinsMixin, ModelAgreementMix
             json.dumps(self.get_filters(), sort_keys=True).encode()
         ).hexdigest()
         return f"{self.request.path}:{params_hash}:0"
-
-    def get_datasets(self):
-        # HABhub Datasets by IFCB Dashboard ID
-        return {dataset.dashboard_id_name: dataset for dataset in Dataset.objects.all()}
 
     def fetch_bin(self, options, bin_pid):
         # get one Bin by pid with the images that count for each species,
@@ -1300,64 +1396,6 @@ class IfcbBinViewSet(BookmarkFiltersMixin, AnnotatedBinsMixin, ModelAgreementMix
             ]
             for species, result in bin_data["species"].items()
         }
-
-    def build_feature(self, bin_data, options, datasets, images=None):
-        # GeoJSON Feature for a Bin, image_numbers are only included in the detail view
-        dataset = datasets.get(bin_data["datasetId"])
-        cell_concentration_data = []
-        for species in options["species_ids"]:
-            result = bin_data["species"].get(species)
-            # with "annotated=true", the species the Bin isn't annotated as
-            if result is None:
-                continue
-            species_data = {
-                "species": species,
-                "cell_concentration": result["value"],
-                "image_count": result["imageCount"],
-                # images with a tagged label like "_TAG_3cell" count as several cells
-                "cell_count": result["cellCount"],
-                "models_agreed": result["modelsAgreed"],
-            }
-            if "modelCounts" in result:
-                # lists instead of dicts so the camelCase renderer doesn't change
-                # the model IDs
-                species_data["model_counts"] = [
-                    {"model_id": model, "image_count": image_count, "cell_count": cell_count}
-                    for model, image_count, cell_count in result["modelCounts"]
-                ]
-                species_data["agreement_counts"] = {
-                    level: {"image_count": counts[0], "cell_count": counts[1]}
-                    for level, counts in result["agreementCounts"].items()
-                }
-            if images is not None:
-                species_data["image_numbers"] = images.get(species, [])
-            cell_concentration_data.append(species_data)
-
-        feature = OrderedDict()
-        feature["id"] = bin_data["binPid"]
-        # required type attribute
-        # must be "Feature" according to GeoJSON spec
-        feature["type"] = "Feature"
-        lng, lat = bin_data["point"]
-        feature["geometry"] = GeometryField().to_representation(
-            Point(lng, lat, srid=4326)
-        )
-        properties = OrderedDict()
-        properties["pid"] = bin_data["binPid"]
-        # HABhub Dataset id like v1, None if the Dataset isn't in the HABhub database
-        properties["dataset"] = dataset.id if dataset else None
-        properties["dataset_id"] = bin_data["datasetId"]
-        properties["sample_time"] = bin_data["sampleTime"]
-        properties["ml_analyzed"] = bin_data["mlAnalyzed"]
-        properties["model_ids"] = bin_data["modelIds"]
-        properties["models_run"] = bin_data["modelsRun"]
-        properties["models_required"] = bin_data["modelsRequired"]
-        properties["species_found"] = [
-            data["species"] for data in cell_concentration_data if data["cell_concentration"]
-        ]
-        properties["cell_concentration_data"] = cell_concentration_data
-        feature["properties"] = properties
-        return feature
 
     def not_found(self, bin_pid):
         return Response(

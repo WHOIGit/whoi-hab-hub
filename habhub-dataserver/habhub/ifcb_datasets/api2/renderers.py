@@ -9,7 +9,7 @@ AGREEMENT_LEVELS = ("any", "majority", "strict")
 
 class BinsCSVRenderer(renderers.BaseRenderer):
     """
-    The ifcb-bins list as CSV (format=csv), one row per Bin with each species'
+    The ifcb-bins list and spatial grid detail as CSV (format=csv), one row per Bin with each species'
     results as columns named "<species> <field>". With model_counts=true it adds
     each model's image count ("<species> <modelId> image_count", empty if the
     model wasn't run on the Bin) and the images and cells with enough votes for

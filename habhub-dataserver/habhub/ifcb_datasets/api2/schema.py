@@ -228,6 +228,24 @@ SPECIES_SCORES_SCHEMA = extend_schema_view(
 FIXED_METRICS_SCHEMA = extend_schema(exclude=True)
 
 
+MODEL_COUNTS = OpenApiParameter(
+    "model_counts", OpenApiTypes.BOOL, QUERY,
+    description=(
+        "true to add modelCounts (each model's images and cells of the species above "
+        "the threshold, by model ID) and agreementCounts (the images and cells with "
+        "enough votes for any, majority and strict agreement) to each species. "
+        "Default: false."
+    ),
+)
+FORMAT = OpenApiParameter(
+    "format", OpenApiTypes.STR, QUERY, enum=["json", "csv"],
+    description=(
+        "csv returns one row per Bin with columns like \"<species> cell_concentration\", "
+        "and with model_counts=true \"<species> <modelId> image_count\" and "
+        "\"<species> majority image_count\". CSV responses aren't paginated. Default: json."
+    ),
+)
+
 GRID_FILTERS = [
     *date_params(),
     SPECIES,
@@ -313,39 +331,29 @@ SPATIAL_GRID_SCHEMA = extend_schema_view(
         summary="Time series for one grid square",
         description=(
             "Every Bin in one grid square with each species' cell concentration, like the "
-            "v1 per-square time series. Use the same query params as the grid request."
+            "v1 per-square time series. Use the same query params as the grid request. "
+            "format=csv returns the square's Bins, oldest first, in the same CSV format "
+            "as the ifcb-bins list."
         ),
         parameters=[
             OpenApiParameter("id", OpenApiTypes.STR, PATH, description="Grid square geohash from the grid list, ex: dry4r."),
             *GRID_FILTERS,
             GRID_LEVEL,
+            MODEL_COUNTS,
+            FORMAT,
         ],
         responses={
-            200: json_response("GeoJSON Feature with the square's timeseriesData for each species."),
+            200: json_response(
+                "GeoJSON Feature with the square's timeseriesData for each species, or CSV "
+                "with format=csv. With model_counts=true each timeseries point has "
+                "modelCounts and agreementCounts."
+            ),
             **ERROR_RESPONSES,
             404: OpenApiResponse(OpenApiTypes.OBJECT, description="Invalid geohash or no Bins in the square."),
         },
     ),
 )
 
-
-MODEL_COUNTS = OpenApiParameter(
-    "model_counts", OpenApiTypes.BOOL, QUERY,
-    description=(
-        "true to add modelCounts (each model's images and cells of the species above "
-        "the threshold, by model ID) and agreementCounts (the images and cells with "
-        "enough votes for any, majority and strict agreement) to each species. "
-        "Default: false."
-    ),
-)
-FORMAT = OpenApiParameter(
-    "format", OpenApiTypes.STR, QUERY, enum=["json", "csv"],
-    description=(
-        "csv returns one row per Bin with columns like \"<species> cell_concentration\", "
-        "and with model_counts=true \"<species> <modelId> image_count\" and "
-        "\"<species> majority image_count\". CSV responses aren't paginated. Default: json."
-    ),
-)
 
 BIN_FEATURE_EXAMPLE = {
     "id": "D20261201T163001_IFCB125",
