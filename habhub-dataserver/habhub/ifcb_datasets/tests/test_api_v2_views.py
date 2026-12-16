@@ -66,17 +66,58 @@ class TestSpatialGridList:
     url = "/api/v2/ifcb-spatial-grid/"
 
     def test_annotated(self, api_client, grid_response):
-        response = annotated_values_response({"binPid": ["BIN1", "BIN2"]})
+        response = annotated_species_response(
+            [("BIN1", "Karenia"), ("BIN1", "Pseudo-nitzschia"), ("BIN2", "Karenia")]
+        )
         grid_response.responses[ANNOTATIONS_INDEX_NAME] = response
 
         result = api_client.get(self.url, dict(DATE_PARAMS, annotated="true", annotation_status="dubious"))
 
         assert result.status_code == 200
-        query = grid_response.searches_for(SUMMARY_INDEX_NAME)[0]["body"]["query"]["bool"]
+        search = grid_response.searches_for(SUMMARY_INDEX_NAME)[0]
+        query = search["body"]["query"]["bool"]
         assert {"terms": {"binPid": ["BIN1", "BIN2"]}} in query["must"]
-        assert {"terms": {"status": ["dubious"]}} in response.requests[0]["query"]["bool"]["filter"]
+        # each Bin only counts for the species it's annotated as
+        assert script_params(search)["annotatedSpecies"] == {
+            "BIN1": ["Karenia", "Pseudo-nitzschia"],
+            "BIN2": ["Karenia"],
+        }
+        filters = response.requests[0]["query"]["bool"]["filter"]
+        assert {"terms": {"status": ["dubious"]}} in filters
+        # only annotations of the requested species, not other taxa
+        assert {"terms": {"species": ["Karenia", "Pseudo-nitzschia"]}} in filters
         # the annotated Bins are looked up once
         assert len(response.requests) == 1
+
+    def test_annotated_species_param(self, api_client, grid_response):
+        response = annotated_species_response([("BIN2", "Karenia")])
+        grid_response.responses[ANNOTATIONS_INDEX_NAME] = response
+
+        api_client.get(self.url, dict(DATE_PARAMS, annotated="true", species="Karenia"))
+
+        # Bins only annotated as another species are skipped
+        assert {"terms": {"species": ["Karenia"]}} in response.requests[0]["query"]["bool"]["filter"]
+        search = grid_response.searches_for(SUMMARY_INDEX_NAME)[0]
+        assert {"terms": {"binPid": ["BIN2"]}} in search["body"]["query"]["bool"]["must"]
+        assert script_params(search)["annotatedSpecies"] == {"BIN2": ["Karenia"]}
+
+    def test_annotated_species_bins(self, api_client, grid_response):
+        grid_response.responses[ANNOTATIONS_INDEX_NAME] = annotated_species_response([("BIN1", "Karenia")])
+        # the square's Bins are only annotated as Karenia
+        square = grid_response.responses[SUMMARY_INDEX_NAME]["aggregations"]["grid"]["value"]["-140|88"]
+        square["species"]["Karenia"]["bins"] = 2
+        del square["species"]["Pseudo-nitzschia"]
+
+        data = api_client.get(self.url, dict(DATE_PARAMS, annotated="true")).json()
+
+        values = data["features"][0]["properties"]["maxMeanValues"]
+        assert [item["species"] for item in values] == ["Karenia"]
+        # mean over the Bins annotated as the species
+        assert values[0]["data"][0]["meanValue"] == 400.0
+
+    def test_not_annotated_no_species_filter(self, api_client, grid_response):
+        api_client.get(self.url, DATE_PARAMS)
+        assert "annotatedSpecies" not in script_params(grid_response.searches_for(SUMMARY_INDEX_NAME)[0])
 
     def test_annotated_invalid_status(self, api_client, grid_response):
         result = api_client.get(self.url, dict(DATE_PARAMS, annotated="true", annotation_status="nope"))
@@ -102,8 +143,8 @@ class TestSpatialGridList:
                             "minModelsRun": 1,
                             "maxModelsRun": 3,
                             "species": {
-                                "Karenia": {"max": 500, "sum": 800, "modelsAgreed": 2, "modelsRun": 3},
-                                "Pseudo-nitzschia": {"max": 0, "sum": 0, "modelsAgreed": 0, "modelsRun": 0},
+                                "Karenia": {"bins": 4, "max": 500, "sum": 800, "modelsAgreed": 2, "modelsRun": 3},
+                                "Pseudo-nitzschia": {"bins": 4, "max": 0, "sum": 0, "modelsAgreed": 0, "modelsRun": 0},
                             },
                         }
                     }
@@ -234,12 +275,33 @@ class TestSpatialGridDetail:
     url = "/api/v2/ifcb-spatial-grid/dry4r/"
 
     def test_annotated(self, api_client, detail_response):
-        detail_response.responses[ANNOTATIONS_INDEX_NAME] = annotated_values_response({"binPid": ["BIN1"]})
+        detail_response.responses[ANNOTATIONS_INDEX_NAME] = annotated_species_response([("BIN1", "Karenia")])
         api_client.get(self.url, dict(DATE_PARAMS, annotated="true"))
-        query = detail_response.searches_for(SUMMARY_INDEX_NAME)[0]["body"]["query"]["bool"]
+        search = detail_response.searches_for(SUMMARY_INDEX_NAME)[0]
+        query = search["body"]["query"]["bool"]
         # with the grid square's bounding box
         assert {"terms": {"binPid": ["BIN1"]}} in query["must"]
         assert any("geo_bounding_box" in clause for clause in query["must"])
+        assert script_field_params(search)["annotatedSpecies"] == {"BIN1": ["Karenia"]}
+
+    def test_annotated_species_points(self, api_client, detail_response):
+        detail_response.responses[ANNOTATIONS_INDEX_NAME] = annotated_species_response(
+            [("BIN1", "Karenia"), ("BIN2", "Pseudo-nitzschia")]
+        )
+        # binResult() leaves out the species a Bin isn't annotated as
+        bins = detail_response.responses[SUMMARY_INDEX_NAME]["hits"]["hits"]
+        for hit in bins:
+            species = hit["fields"]["binResult"][0]["species"]
+            if hit["fields"]["binPid"][0] == "BIN2":
+                del species["Karenia"]
+            else:
+                del species["Pseudo-nitzschia"]
+
+        data = api_client.get(self.url, dict(DATE_PARAMS, annotated="true")).json()
+
+        karenia, pseudo = data["properties"]["timeseriesData"]
+        assert [point["binPid"] for point in karenia["data"]] == ["BIN1"]
+        assert [point["binPid"] for point in pseudo["data"]] == ["BIN2"]
 
     @pytest.fixture
     def detail_response(self, fake_opensearch, target_species):
@@ -299,22 +361,28 @@ class TestSpatialGridDetail:
         assert api_client.get(self.url, DATE_PARAMS).status_code == 404
 
 
-def annotated_values_response(values_by_field):
-    """Fake composite aggregation of the annotations index, records the requests."""
+def annotated_species_response(pairs, name="bin", field="binPid"):
+    """
+    Fake composite aggregation of the annotations index by binPid (or imagePid)
+    and species, records the requests. pairs are (pid, species).
+    """
     requests = []
 
     def search(body):
         requests.append(body)
         composite = body["aggs"]["values"]["composite"]
-        field = composite["sources"][0]["value"]["terms"]["field"]
-        values = sorted(values_by_field.get(field, []))
-        after = composite.get("after", {}).get("value")
+        assert composite["sources"] == [
+            {name: {"terms": {"field": field}}},
+            {"species": {"terms": {"field": "species"}}},
+        ]
+        values = sorted(pairs)
+        after = composite.get("after")
         if after is not None:
-            values = [value for value in values if value > after]
+            values = [value for value in values if value > (after[name], after["species"])]
         page = values[: composite["size"]]
-        result = {"buckets": [{"key": {"value": value}} for value in page]}
+        result = {"buckets": [{"key": {name: pid, "species": species}} for pid, species in page]}
         if page:
-            result["after_key"] = {"value": page[-1]}
+            result["after_key"] = {name: page[-1][0], "species": page[-1][1]}
         return {"aggregations": {"values": result}}
 
     search.requests = requests
@@ -340,15 +408,23 @@ class TestBins:
             for clause in body["query"]["bool"]["must"]:
                 if "binPid" in clause.get("terms", {}):
                     terms.extend(clause["terms"]["binPid"] or ["(none)"])
-            include_images = body["script_fields"]["binResult"]["script"]["params"].get("includeImages")
+            params = body["script_fields"]["binResult"]["script"]["params"]
+            include_images = params.get("includeImages")
             results = []
             for item in self.bins:
                 if terms and item["fields"]["binPid"][0] not in terms:
                     continue
                 item = copy.deepcopy(item)
+                species = item["fields"]["binResult"][0]["species"]
                 if not include_images:
-                    for result in item["fields"]["binResult"][0]["species"].values():
+                    for result in species.values():
                         result.pop("images", None)
+                # like binResult(), only the species the Bin is annotated as
+                if "annotatedSpecies" in params:
+                    annotated = params["annotatedSpecies"].get(item["fields"]["binPid"][0], [])
+                    for key in list(species):
+                        if key not in annotated:
+                            del species[key]
                 results.append(item)
             return hits(*results)
 
@@ -708,7 +784,7 @@ class TestBins:
 
 
     def test_list_annotated(self, api_client, bin_responses):
-        response = annotated_values_response({"binPid": ["BIN1"]})
+        response = annotated_species_response([("BIN1", "Karenia")])
         bin_responses.responses[ANNOTATIONS_INDEX_NAME] = response
 
         data = api_client.get(
@@ -717,12 +793,16 @@ class TestBins:
         ).json()
 
         # only the Bins with annotations are requested from the summary index
-        query = bin_responses.searches_for(SUMMARY_INDEX_NAME)[0]["body"]["query"]["bool"]
+        search = bin_responses.searches_for(SUMMARY_INDEX_NAME)[0]
+        query = search["body"]["query"]["bool"]
         assert {"terms": {"binPid": ["BIN1"]}} in query["must"]
+        # each Bin only has results for the species it's annotated as
+        assert script_field_params(search)["annotatedSpecies"] == {"BIN1": ["Karenia"]}
         assert [feature["id"] for feature in data["features"]] == ["BIN1"]
         # the annotations use the request's date and dataset filters and status
         filters = response.requests[0]["query"]["bool"]["filter"]
         assert {"terms": {"status": ["validated"]}} in filters
+        assert {"terms": {"species": ["Karenia", "Pseudo-nitzschia"]}} in filters
         assert {"terms": {"datasetId": ["harpswell"]}} in filters
         assert any("sampleTime" in clause.get("range", {}) for clause in filters)
 
@@ -730,18 +810,46 @@ class TestBins:
         from habhub.ifcb_datasets.api2.views import IfcbBinViewSet
 
         monkeypatch.setattr(IfcbBinViewSet, "annotated_page_size", 2)
-        response = annotated_values_response({"binPid": ["BIN1", "BIN2", "BIN3"]})
+        response = annotated_species_response(
+            [("BIN1", "Karenia"), ("BIN2", "Karenia"), ("BIN2", "Pseudo-nitzschia"), ("BIN3", "Karenia")]
+        )
         bin_responses.responses[ANNOTATIONS_INDEX_NAME] = response
         api_client.get("/api/v2/ifcb-bins/", dict(DATE_PARAMS, annotated="true"))
         query = bin_responses.searches_for(SUMMARY_INDEX_NAME)[0]["body"]["query"]["bool"]
         assert {"terms": {"binPid": ["BIN1", "BIN2", "BIN3"]}} in query["must"]
 
     def test_list_annotated_without_annotations(self, api_client, bin_responses):
-        bin_responses.responses[ANNOTATIONS_INDEX_NAME] = annotated_values_response({})
+        bin_responses.responses[ANNOTATIONS_INDEX_NAME] = annotated_species_response([])
         data = api_client.get("/api/v2/ifcb-bins/", dict(DATE_PARAMS, annotated="true")).json()
         query = bin_responses.searches_for(SUMMARY_INDEX_NAME)[0]["body"]["query"]["bool"]
         assert {"terms": {"binPid": []}} in query["must"]
         assert data["features"] == []
+
+    def test_list_annotated_species(self, api_client, bin_responses):
+        bin_responses.responses[ANNOTATIONS_INDEX_NAME] = annotated_species_response(
+            [("BIN1", "Karenia"), ("BIN2", "Pseudo-nitzschia")]
+        )
+
+        data = api_client.get("/api/v2/ifcb-bins/", dict(DATE_PARAMS, annotated="true")).json()
+        species = {
+            feature["id"]: [item["species"] for item in feature["properties"]["cellConcentrationData"]]
+            for feature in data["features"]
+        }
+        assert species == {"BIN1": ["Karenia"], "BIN2": ["Pseudo-nitzschia"]}
+
+        # CSV leaves the columns of the species a Bin isn't annotated as empty
+        response = api_client.get("/api/v2/ifcb-bins/", dict(DATE_PARAMS, annotated="true", format="csv"))
+        rows = {row["bin"]: row for row in csv.DictReader(io.StringIO(response.content.decode()))}
+        assert rows["BIN1"]["Karenia cell_concentration"] == "719"
+        assert rows["BIN1"]["Pseudo-nitzschia cell_concentration"] == ""
+        assert rows["BIN2"]["Karenia cell_concentration"] == ""
+        assert rows["BIN2"]["Pseudo-nitzschia cell_concentration"] == "0"
+
+    def test_detail_ignores_annotated(self, api_client, bin_responses):
+        api_client.get("/api/v2/ifcb-bins/BIN1/", dict(DATE_PARAMS, annotated="true"))
+        # only the annotation counts are fetched, not the annotated Bins
+        assert not any("aggs" in search["body"] for search in bin_responses.searches_for(ANNOTATIONS_INDEX_NAME))
+        assert "annotatedSpecies" not in script_field_params(bin_responses.searches_for(SUMMARY_INDEX_NAME)[0])
 
     def test_list_not_annotated_by_default(self, api_client, bin_responses):
         api_client.get("/api/v2/ifcb-bins/", dict(DATE_PARAMS, annotated="false"))
@@ -955,23 +1063,67 @@ class TestSpeciesScores:
 
     def test_list_annotated(self, api_client, fake_opensearch):
         fake_opensearch.responses[SCORES_INDEX_NAME] = {"hits": {"total": {"value": 0}, "hits": []}}
-        response = annotated_values_response({"imagePid": ["BIN1_00003", "BIN1_00007"]})
+        response = annotated_species_response(
+            [("BIN1_00003", "Karenia"), ("BIN1_00007", "Karenia")], name="image", field="imagePid"
+        )
         fake_opensearch.responses[ANNOTATIONS_INDEX_NAME] = response
 
         result = api_client.get(
             "/api/v2/ifcb-species-scores/",
-            {"species": "Karenia", "score_gte": "0.9", "annotated": "true"},
+            {"species": "Karenia,Karenia_TAG_2cell", "score_gte": "0.9", "annotated": "true"},
         )
 
         assert result.status_code == 200
         query = fake_opensearch.searches_for(SCORES_INDEX_NAME)[0]["body"]["query"]["bool"]
-        assert {"terms": {"imagePid": ["BIN1_00003", "BIN1_00007"]}} in query["must"]
-        # the species and score filters are for the classifier results, not the
-        # annotations: any annotation of an image the models found as Karenia counts
+        # records of the images annotated as the record's species, tagged labels
+        # count as their species
+        assert {
+            "bool": {
+                "should": [
+                    {
+                        "bool": {
+                            "filter": [
+                                {"terms": {"imagePid": ["BIN1_00003", "BIN1_00007"]}},
+                                {
+                                    "bool": {
+                                        "should": [
+                                            {"term": {"species": "Karenia"}},
+                                            {"prefix": {"species": "Karenia_TAG_"}},
+                                        ],
+                                        "minimum_should_match": 1,
+                                    }
+                                },
+                            ]
+                        }
+                    }
+                ],
+                "minimum_should_match": 1,
+            }
+        } in query["must"]
+        # only annotations of the requested species, the score filter is for the
+        # classifier results
         filters = response.requests[0]["query"]["bool"]["filter"]
-        assert not any("species" in clause.get("terms", {}) for clause in filters)
+        assert {"terms": {"species": ["Karenia"]}} in filters
         assert not any("score" in clause.get("range", {}) for clause in filters)
         assert {"terms": {"status": ["validated", "dubious"]}} in filters
+
+    def test_list_annotated_any_species(self, api_client, fake_opensearch):
+        fake_opensearch.responses[SCORES_INDEX_NAME] = {"hits": {"total": {"value": 0}, "hits": []}}
+        response = annotated_species_response(
+            [("BIN1_00003", "Karenia"), ("BIN1_00007", "Pseudo-nitzschia")], name="image", field="imagePid"
+        )
+        fake_opensearch.responses[ANNOTATIONS_INDEX_NAME] = response
+
+        api_client.get("/api/v2/ifcb-species-scores/", {"annotated": "true"})
+
+        # without a species param, any TargetSpecies annotation
+        assert {"exists": {"field": "species"}} in response.requests[0]["query"]["bool"]["filter"]
+        query = fake_opensearch.searches_for(SCORES_INDEX_NAME)[0]["body"]["query"]["bool"]
+        annotated = query["must"][-1]["bool"]["should"]
+        assert [clause["bool"]["filter"][0] for clause in annotated] == [
+            {"terms": {"imagePid": ["BIN1_00003"]}},
+            {"terms": {"imagePid": ["BIN1_00007"]}},
+        ]
 
     def test_list_annotated_error(self, api_client, fake_opensearch):
         def fail(body):
@@ -985,8 +1137,8 @@ class TestSpeciesScores:
         from habhub.ifcb_datasets.api2.views import SpeciesScoresIndexViewSet
 
         monkeypatch.setattr(SpeciesScoresIndexViewSet, "max_annotated_values", 2)
-        fake_opensearch.responses[ANNOTATIONS_INDEX_NAME] = annotated_values_response(
-            {"imagePid": ["A", "B", "C"]}
+        fake_opensearch.responses[ANNOTATIONS_INDEX_NAME] = annotated_species_response(
+            [("A", "Karenia"), ("B", "Karenia"), ("C", "Karenia")], name="image", field="imagePid"
         )
         result = api_client.get("/api/v2/ifcb-species-scores/", {"annotated": "true"})
         assert result.status_code == 400
@@ -1164,7 +1316,7 @@ class TestBinLocations:
     url = "/api/v2/ifcb-bin-locations/"
 
     def test_annotated(self, api_client, fake_opensearch):
-        fake_opensearch.responses[ANNOTATIONS_INDEX_NAME] = annotated_values_response({"binPid": ["BIN1"]})
+        fake_opensearch.responses[ANNOTATIONS_INDEX_NAME] = annotated_species_response([("BIN1", "Karenia")])
         result = api_client.get(self.url, dict(DATE_PARAMS, annotated="true"))
         assert result.status_code == 200
         query = fake_opensearch.searches_for(SUMMARY_INDEX_NAME)[0]["body"]["query"]["bool"]

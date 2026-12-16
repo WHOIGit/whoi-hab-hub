@@ -45,6 +45,8 @@ from ..opensearch import (
     GRID_MAP_SCRIPT,
     GRID_COMBINE_SCRIPT,
     GRID_REDUCE_SCRIPT,
+    TAG_SEPARATOR,
+    label_species,
 )
 from habhub.core.constants import API_URL
 from habhub.core.models import MapBookmark, TargetSpecies, Metric
@@ -156,7 +158,8 @@ class BookmarkFiltersMixin:
 
 # EcoTaxa annotations from the "ecotaxa-annotations" index.
 # The "annotation_status" param filters them: validated, dubious or both (default).
-# List views take "annotated=true" to only return Bins or images with annotations.
+# List views take "annotated=true" to only return Bins or images annotated as the
+# species, see annotated_images_filter() and AnnotatedBinsMixin.
 class AnnotationsMixin:
     # a Bin has a few thousand images at most
     annotations_limit = 10000
@@ -170,14 +173,12 @@ class AnnotationsMixin:
             raise ValidationError({"annotated": "Use true or false"})
         return param == "true"
 
-    def annotated_filter(self, field):
+    def annotation_keys(self, fields, extra_filters=None):
         """
-        Terms query for the binPid or imagePid of every annotation matching the
-        request's date range, dataset, bounding box and annotation_status filters,
-        None if the "annotated" param isn't set.
+        Every unique combination of the annotation fields ({name: field}) for the
+        annotations matching the request's date range, dataset, bounding box and
+        annotation_status filters, as {name: value} dicts.
         """
-        if not self.annotated_only():
-            return None
         query = self.handle_query_param_filters()["query"]["bool"]
         # the annotations index has the same sampleTime/datasetId/point fields, but
         # the species/model/score filters are for the classifier results
@@ -190,10 +191,11 @@ class AnnotationsMixin:
         if query.get("filter"):
             filters.append(query["filter"])
         filters.append({"terms": {"status": self.get_annotation_statuses()}})
+        filters.extend(extra_filters or [])
 
         composite = {
             "size": self.annotated_page_size,
-            "sources": [{"value": {"terms": {"field": field}}}],
+            "sources": [{name: {"terms": {"field": field}}} for name, field in fields.items()],
         }
         body = {
             "size": 0,
@@ -201,7 +203,7 @@ class AnnotationsMixin:
             "aggs": {"values": {"composite": composite}},
         }
         os_client = connect_opensearch()
-        values = []
+        keys = []
         # page through the unique values
         while True:
             response = os_client.search(
@@ -209,15 +211,65 @@ class AnnotationsMixin:
             )
             results = response.get("aggregations", {}).get("values", {})
             buckets = results.get("buckets", [])
-            values.extend(bucket["key"]["value"] for bucket in buckets)
-            if len(values) > self.max_annotated_values:
+            keys.extend(bucket["key"] for bucket in buckets)
+            if len(keys) > self.max_annotated_values:
                 raise ValidationError(
                     {"annotated": "Too many annotated results, use a shorter date range or smaller area"}
                 )
             if len(buckets) < self.annotated_page_size or not results.get("after_key"):
                 break
             composite["after"] = results["after_key"]
-        return {"terms": {field: values}}
+        return keys
+
+    def annotated_images_filter(self):
+        """
+        Query for the image score records whose image is annotated as the record's
+        species, for the annotations matching the request's date range, dataset,
+        bounding box and annotation_status filters. A tagged label like
+        "Karenia_TAG_2cell" counts as its species. None if the "annotated" param
+        isn't set.
+        """
+        if not self.annotated_only():
+            return None
+        species_param = self.query_params.get("species")
+        species_ids = (
+            sorted({label_species(s.strip()) for s in species_param.split(",") if s.strip()})
+            if species_param
+            # annotations of taxa that aren't a TargetSpecies have no species
+            else None
+        )
+        keys = self.annotation_keys(
+            {"image": "imagePid", "species": "species"},
+            [{"terms": {"species": species_ids}} if species_ids else {"exists": {"field": "species"}}],
+        )
+        species_images = {}
+        for key in keys:
+            species_images.setdefault(key["species"], []).append(key["image"])
+        return {
+            "bool": {
+                "should": [
+                    {
+                        "bool": {
+                            "filter": [
+                                {"terms": {"imagePid": images}},
+                                {
+                                    "bool": {
+                                        "should": [
+                                            {"term": {"species": species}},
+                                            {"prefix": {"species": species + TAG_SEPARATOR}},
+                                        ],
+                                        "minimum_should_match": 1,
+                                    }
+                                },
+                            ]
+                        }
+                    }
+                    for species, images in sorted(species_images.items())
+                ],
+                # no annotations matches nothing
+                "minimum_should_match": 1,
+            }
+        }
 
     def get_annotation_statuses(self):
         param = self.request.query_params.get("annotation_status")
@@ -343,9 +395,9 @@ class SpeciesScoresIndexViewSet(BookmarkFiltersMixin, ScoresFiltersMixin, Annota
             )
 
         query = self.handle_query_param_filters()
-        # only the images with annotations
+        # only the images annotated as the record's species
         try:
-            annotated = self.annotated_filter("imagePid")
+            annotated = self.annotated_images_filter()
         except ValidationError:
             raise
         except Exception as err:
@@ -761,7 +813,7 @@ class ModelAgreementMixin(ScoresFiltersMixin):
         ] + (extra_filters or [])
         return dict(query["query"]["bool"], must=must)
 
-    def get_script_params(self, options):
+    def get_script_params(self, options, annotated=True):
         # params for binResult() in ifcb_datasets/opensearch.py
         params = {
             "species": options["species_ids"],
@@ -780,8 +832,9 @@ class ModelAgreementMixin(ScoresFiltersMixin):
 
     def fetch_bins(self, options, extra_filters=None, bool_query=None, include_images=False):
         # return all Bins matching the query params (or bool_query) with their
-        # species results, calculated in Opensearch by binResult()
-        params = self.get_script_params(options)
+        # species results, calculated in Opensearch by binResult(). A bool_query
+        # doesn't use the "annotated" param, see AnnotatedBinsMixin
+        params = self.get_script_params(options, annotated=bool_query is None)
         if include_images:
             params["includeImages"] = True
         query = {
@@ -851,17 +904,49 @@ class ModelAgreementMixin(ScoresFiltersMixin):
 
 
 # Views that query the Bin summary index: "annotated=true" limits the Bins to
-# those with EcoTaxa annotations. Goes before ModelAgreementMixin in the bases.
+# those with EcoTaxa annotations of the requested species, so the results are the
+# ones human observers confirmed. A Bin only counts for the species it's annotated
+# as: Bins without annotations of a requested species are skipped, and each Bin's
+# results only include the requested species it is annotated as. Annotations of
+# taxa that aren't a TargetSpecies don't count. Goes before ModelAgreementMixin in
+# the bases.
 class AnnotatedBinsMixin(AnnotationsMixin):
+    @cached_property
+    def annotated_bin_species(self):
+        """
+        {binPid: [species IDs]} of the annotated Bins and the requested species
+        they're annotated as, None if the "annotated" param isn't set.
+        """
+        if not self.annotated_only():
+            return None
+        species_ids = self.get_options()["species_ids"]
+        keys = self.annotation_keys(
+            {"bin": "binPid", "species": "species"},
+            [{"terms": {"species": species_ids}}],
+        )
+        bin_species = {}
+        for key in keys:
+            bin_species.setdefault(key["bin"], []).append(key["species"])
+        return bin_species
+
     @cached_property
     def annotated_bins_filter(self):
         # looked up once per request, the views can build several queries
-        return self.annotated_filter("binPid")
+        bin_species = self.annotated_bin_species
+        return None if bin_species is None else {"terms": {"binPid": list(bin_species)}}
 
     def get_bool_query(self, extra_filters=None):
         if self.annotated_bins_filter:
             extra_filters = [*(extra_filters or []), self.annotated_bins_filter]
         return super().get_bool_query(extra_filters)
+
+    def get_script_params(self, options, annotated=True):
+        # annotated=False for queries that don't use the "annotated" param, ex: a
+        # Bin by pid
+        params = super().get_script_params(options)
+        if annotated and self.annotated_bin_species is not None:
+            params["annotatedSpecies"] = self.annotated_bin_species
+        return params
 
 
 # API view to return spatial grid of species cell concentrations from AWS Opensearch.
@@ -945,7 +1030,10 @@ class IfcbSpatialGridViewSet(AnnotatedBinsMixin, ModelAgreementMixin, viewsets.V
         for (grid_lng, grid_lat), square in sorted(grid_squares.items()):
             max_mean_values = []
             for species in options["species_ids"]:
-                result = square["species"][species]
+                result = square["species"].get(species)
+                # no Bins for the species, only with "annotated=true"
+                if result is None:
+                    continue
                 max_mean_values.append(
                     {
                         "species": species,
@@ -955,7 +1043,7 @@ class IfcbSpatialGridViewSet(AnnotatedBinsMixin, ModelAgreementMixin, viewsets.V
                                 "metric_name": options["metric_name"],
                                 "max_value": result["max"],
                                 # Bins without the species count as 0
-                                "mean_value": result["sum"] / square["bins"],
+                                "mean_value": result["sum"] / result["bins"],
                                 "units": options["metric_units"],
                                 # model agreement for the Bin with the max value
                                 "models_agreed": result["modelsAgreed"],
@@ -1084,7 +1172,10 @@ class IfcbSpatialGridViewSet(AnnotatedBinsMixin, ModelAgreementMixin, viewsets.V
             # location of each Bin to tell those apart
             bin_lng, bin_lat = bin_data["point"]
             for species_item in timeseries_data:
-                result = bin_data["species"][species_item["species"]]
+                result = bin_data["species"].get(species_item["species"])
+                # with "annotated=true", Bins not annotated as the species
+                if result is None:
+                    continue
                 species_item["data"].append(
                     {
                         "sample_time": date_str,
@@ -1215,7 +1306,10 @@ class IfcbBinViewSet(BookmarkFiltersMixin, AnnotatedBinsMixin, ModelAgreementMix
         dataset = datasets.get(bin_data["datasetId"])
         cell_concentration_data = []
         for species in options["species_ids"]:
-            result = bin_data["species"][species]
+            result = bin_data["species"].get(species)
+            # with "annotated=true", the species the Bin isn't annotated as
+            if result is None:
+                continue
             species_data = {
                 "species": species,
                 "cell_concentration": result["value"],

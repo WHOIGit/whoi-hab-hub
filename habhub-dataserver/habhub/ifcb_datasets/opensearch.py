@@ -251,6 +251,8 @@ def build_image_fields(species_images):
 #                ('modelCounts': [[modelId, images, cells], ...]) and the images and
 #                cells with enough votes for each agreement level
 #                ('agreementCounts': {any|majority|strict: [images, cells]})
+#   annotatedSpecies: optional {binPid: [species IDs]}, only return the species a Bin
+#                     is annotated as (Bins missing from it return no species)
 BIN_RESULT_FUNCTION = """
 Map binResult(Map doc, Map params) {
     if (doc['mlAnalyzed'].size() == 0 || doc['point'].size() == 0) {
@@ -286,8 +288,20 @@ Map binResult(Map doc, Map params) {
     // models needed for each agreement level, for modelCounts
     int[] levelRequired = new int[] {1, majorityRequired, strictRequired};
 
+    // the species the Bin is annotated as, null to use all species
+    List annotatedSpecies = null;
+    if (params.containsKey('annotatedSpecies')) {
+        annotatedSpecies = params.annotatedSpecies.get(doc['binPid'].value);
+        if (annotatedSpecies == null) {
+            annotatedSpecies = new ArrayList();
+        }
+    }
+
     Map speciesResults = new HashMap();
     for (def species : params.species) {
+        if (annotatedSpecies != null && !annotatedSpecies.contains(species)) {
+            continue;
+        }
         int minBucket = params.minBuckets.get(species);
         // each model's images above the threshold, packed one model after another
         // into the same arrays. A model's images come from the "i" field (1 cell
@@ -472,8 +486,9 @@ BIN_RESULT_SCRIPT = BIN_RESULT_FUNCTION + "return binResult(doc, params);"
 # Scripted metric to build the spatial grid in Opensearch from the summary index doc
 # values, so only one result per grid square is returned instead of every Bin.
 # For each Bin: snap the point to the grid and calculate binResult(). For each grid
-# square: the number of Bins, the number of models run, and each species' max/sum
-# value and model agreement at the max value.
+# square: the number of Bins, the number of models run, and each species' number of
+# Bins, max/sum value and model agreement at the max value. A species' number of Bins
+# is lower than the square's when binResult() leaves it out (params.annotatedSpecies).
 # params: binResult() params, and
 #   gridLevel: grid square size in degrees
 GRID_INIT_SCRIPT = "state.squares = new HashMap();"
@@ -513,9 +528,10 @@ for (def entry : bin.species.entrySet()) {
     int modelsAgreed = entry.getValue().modelsAgreed;
     def result = square.species.get(entry.getKey());
     if (result == null) {
-        result = ['max': 0L, 'sum': 0L, 'modelsAgreed': 0, 'modelsRun': 0];
+        result = ['bins': 0, 'max': 0L, 'sum': 0L, 'modelsAgreed': 0, 'modelsRun': 0];
         square.species.put(entry.getKey(), result);
     }
+    result.bins += 1;
     result.sum += concentration;
     // ties keep the Bin with the most agreeing models, then the most models run
     if (concentration > result.max || (concentration == result.max && concentration > 0
@@ -553,6 +569,11 @@ for (def shardSquares : states) {
         for (def speciesEntry : other.species.entrySet()) {
             def result = square.species.get(speciesEntry.getKey());
             def otherResult = speciesEntry.getValue();
+            if (result == null) {
+                square.species.put(speciesEntry.getKey(), otherResult);
+                continue;
+            }
+            result.bins += otherResult.bins;
             result.sum += otherResult.sum;
             if (otherResult.max > result.max || (otherResult.max == result.max && otherResult.max > 0
                     && (otherResult.modelsAgreed > result.modelsAgreed

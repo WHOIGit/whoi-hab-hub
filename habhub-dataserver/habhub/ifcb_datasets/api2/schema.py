@@ -134,11 +134,21 @@ ANNOTATION_STATUS = OpenApiParameter(
 ANNOTATED = OpenApiParameter(
     "annotated", OpenApiTypes.BOOL, QUERY,
     description=(
-        "true to only return results with EcoTaxa annotations, filtered by "
-        "annotation_status. Default: false."
+        "true to only use Bins with EcoTaxa annotations of the requested species, "
+        "filtered by annotation_status. Each Bin only has results for the species "
+        "it's annotated as, other species are left out. Annotations of other taxa "
+        "don't count. Default: false."
     ),
 )
 ANNOTATED_FILTERS = [ANNOTATED, ANNOTATION_STATUS]
+ANNOTATED_IMAGES = OpenApiParameter(
+    "annotated", OpenApiTypes.BOOL, QUERY,
+    description=(
+        "true to only return the records of images with an EcoTaxa annotation of "
+        "the record's species, filtered by annotation_status. Tagged labels like "
+        "Karenia_TAG_2cell count as their species. Default: false."
+    ),
+)
 
 SPECIES_SCORES_SCHEMA = extend_schema_view(
     list=extend_schema(
@@ -161,7 +171,8 @@ SPECIES_SCORES_SCHEMA = extend_schema_view(
                 description="Only return records with a score of at least this value.",
             ),
             *BBOX,
-            *ANNOTATED_FILTERS,
+            ANNOTATED_IMAGES,
+            ANNOTATION_STATUS,
             *page_params(1000, 10000),
             OpenApiParameter(
                 "search_after", OpenApiTypes.STR, QUERY,
@@ -225,7 +236,18 @@ GRID_FILTERS = [
     MODEL_ID,
     DATASET_ID,
     *BBOX,
-    *ANNOTATED_FILTERS,
+    OpenApiParameter(
+        "annotated", OpenApiTypes.BOOL, QUERY,
+        description=(
+            "true to only use Bins with EcoTaxa annotations of the requested species, "
+            "filtered by annotation_status. Each Bin only counts for the species it's "
+            "annotated as: a species is left out of a grid square (and a Bin out of a "
+            "species' timeseries) without annotations of it, and the mean is over the "
+            "Bins annotated as the species. Annotations of other taxa don't count. "
+            "Default: false."
+        ),
+    ),
+    ANNOTATION_STATUS,
 ]
 GRID_LEVEL = OpenApiParameter(
     "grid_level", OpenApiTypes.FLOAT, QUERY, default=0.5,
