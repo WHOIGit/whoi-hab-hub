@@ -98,6 +98,7 @@ LOCAL_APPS = [
     "habhub.esp_instrument",
     "habhub.ifcb_cruises",
     "habhub.ifcb_datasets",
+    "habhub.ecotaxa",
     "habhub.monitoring_systems",
 ]
 # https://docs.djangoproject.com/en/dev/ref/settings/#installed-apps
@@ -377,8 +378,8 @@ CELERY_BEAT_SCHEDULE = {
              # Executes every 5 minutes
              'schedule': crontab(minute='*/10'),
          },
-    "sync_ecotaxa_annotations_task": {
-        "task": "habhub.ifcb_datasets.tasks.sync_ecotaxa_annotations",
+    "sync_ecotaxa_task": {
+        "task": "habhub.ecotaxa.tasks.sync_ecotaxa",
         "schedule": crontab(minute=0, hour=3),
     },
      #"prewarm_api_cache_task": {
@@ -387,7 +388,8 @@ CELERY_BEAT_SCHEDULE = {
      #},
 }
 
-# EcoTaxa login for syncing annotations of IFCB images, see habhub/ifcb_datasets/ecotaxa.py
+# EcoTaxa login for syncing the EcoTaxa data layer, see habhub/ecotaxa/sync.py
+ECOTAXA_URL = env("ECOTAXA_URL", default="https://ecotaxa.obs-vlfr.fr")
 ECOTAXA_API_URL = env("ECOTAXA_API_URL", default="https://ecotaxa.obs-vlfr.fr/api")
 ECOTAXA_USERNAME = env("ECOTAXA_USERNAME", default="")
 ECOTAXA_PASSWORD = env("ECOTAXA_PASSWORD", default="")
@@ -410,7 +412,6 @@ OPENSEARCH_AWS_SECRET_ACCESS_KEY = env("OPENSEARCH_AWS_SECRET_ACCESS_KEY", defau
 # Index names, see habhub/ifcb_datasets/opensearch.py
 OPENSEARCH_SCORES_INDEX = env("OPENSEARCH_SCORES_INDEX", default="species-scores")
 OPENSEARCH_SUMMARY_INDEX = env("OPENSEARCH_SUMMARY_INDEX", default="bin-species-summary")
-OPENSEARCH_ANNOTATIONS_INDEX = env("OPENSEARCH_ANNOTATIONS_INDEX", default="ecotaxa-annotations")
 
 # Summernote config
 SUMMERNOTE_THEME = "bs4"

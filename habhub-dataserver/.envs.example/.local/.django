@@ -58,4 +58,3 @@ OPENSEARCH_AWS_SECRET_ACCESS_KEY=
 # Index names, default to the production names
 # OPENSEARCH_SCORES_INDEX=species-scores
 # OPENSEARCH_SUMMARY_INDEX=bin-species-summary
-# OPENSEARCH_ANNOTATIONS_INDEX=ecotaxa-annotations

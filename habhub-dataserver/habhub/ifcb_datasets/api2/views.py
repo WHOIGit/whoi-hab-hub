@@ -14,6 +14,7 @@ from django.core.exceptions import ImproperlyConfigured
 from django.core.cache import cache
 from django.db.models import Q
 from django.urls import reverse
+from django.utils import timezone
 from rest_framework import status, viewsets
 from rest_framework.decorators import action
 
@@ -34,9 +35,8 @@ from .schema import (
 )
 from ..models import Dataset
 from ..api.cache_utils import create_cache_key
+from habhub.ecotaxa.models import ANNOTATION_STATUSES, EcotaxaObject
 from ..opensearch import (
-    ANNOTATIONS_INDEX_NAME,
-    ANNOTATION_STATUSES,
     IMAGE_MIN_SCORE,
     SCORES_INDEX_NAME,
     SUMMARY_INDEX_NAME,
@@ -156,7 +156,8 @@ class BookmarkFiltersMixin:
         }
 
 
-# EcoTaxa annotations from the "ecotaxa-annotations" index.
+# EcoTaxa annotations: the validated and dubious objects of the EcoTaxa data layer
+# (habhub/ecotaxa) that are IFCB images of a TargetSpecies.
 # The "annotation_status" param filters them: validated, dubious or both (default).
 # List views take "annotated=true" to only return Bins or images annotated as the
 # species, see annotated_images_filter() and AnnotatedBinsMixin.
@@ -165,7 +166,6 @@ class AnnotationsMixin:
     annotations_limit = 10000
     # max values in an Opensearch terms query (index.max_terms_count)
     max_annotated_values = 65536
-    annotated_page_size = 10000
 
     def annotated_only(self):
         param = self.query_params.get("annotated", "false")
@@ -173,53 +173,53 @@ class AnnotationsMixin:
             raise ValidationError({"annotated": "Use true or false"})
         return param == "true"
 
-    def annotation_keys(self, fields, extra_filters=None):
-        """
-        Every unique combination of the annotation fields ({name: field}) for the
-        annotations matching the request's date range, dataset, bounding box and
-        annotation_status filters, as {name: value} dicts.
-        """
-        query = self.handle_query_param_filters()["query"]["bool"]
-        # the annotations index has the same sampleTime/datasetId/point fields, but
-        # the species/model/score filters are for the classifier results
-        filters = [
-            clause
-            for clause in query["must"]
-            if not {"species", "modelId"} & clause.get("terms", {}).keys()
-            and "score" not in clause.get("range", {})
-        ]
-        if query.get("filter"):
-            filters.append(query["filter"])
-        filters.append({"terms": {"status": self.get_annotation_statuses()}})
-        filters.extend(extra_filters or [])
+    def annotations_queryset(self):
+        """The annotations with the request's annotation_status filter."""
+        return EcotaxaObject.objects.filter(
+            status__in=self.get_annotation_statuses(),
+        ).exclude(bin_pid="")
 
-        composite = {
-            "size": self.annotated_page_size,
-            "sources": [{name: {"terms": {"field": field}}} for name, field in fields.items()],
-        }
-        body = {
-            "size": 0,
-            "query": {"bool": {"filter": filters}},
-            "aggs": {"values": {"composite": composite}},
-        }
-        os_client = connect_opensearch()
-        keys = []
-        # page through the unique values
-        while True:
-            response = os_client.search(
-                index=ANNOTATIONS_INDEX_NAME, body=body, ignore_unavailable=True, request_timeout=60
+    def annotation_keys(self, pid_field, species_ids=None):
+        """
+        The unique (pid, TargetSpecies ID) pairs of the annotations matching the
+        request's date range, dataset and annotation_status filters, pid_field is
+        "bin_pid" or "orig_id" (the image pid). Only annotations of the species_ids, or
+        of any TargetSpecies if None. The views' Opensearch queries apply the rest of
+        the filters.
+        """
+        annotations = self.annotations_queryset().filter(target_species__isnull=False)
+        if species_ids is not None:
+            annotations = annotations.filter(target_species__species_id__in=species_ids)
+        start_date, end_date = self.annotation_date_range()
+        annotations = annotations.filter(sample_time__date__gte=start_date, sample_time__date__lte=end_date)
+        dataset_id = self.query_params.get("dataset_id")
+        if dataset_id:
+            annotations = annotations.filter(dataset_id__in=dataset_id.split(","))
+        keys = list(
+            annotations.order_by().values_list(pid_field, "target_species__species_id").distinct()
+        )
+        if len(keys) > self.max_annotated_values:
+            raise ValidationError(
+                {"annotated": "Too many annotated results, use a shorter date range or smaller area"}
             )
-            results = response.get("aggregations", {}).get("values", {})
-            buckets = results.get("buckets", [])
-            keys.extend(bucket["key"] for bucket in buckets)
-            if len(keys) > self.max_annotated_values:
-                raise ValidationError(
-                    {"annotated": "Too many annotated results, use a shorter date range or smaller area"}
-                )
-            if len(buckets) < self.annotated_page_size or not results.get("after_key"):
-                break
-            composite["after"] = results["after_key"]
         return keys
+
+    def annotation_date_range(self):
+        # the start_date/end_date params, with the same defaults as the Opensearch queries
+        try:
+            start_date = (
+                datetime.date.fromisoformat(self.query_params["start_date"])
+                if self.query_params.get("start_date")
+                else (timezone.now() - self.default_date_range).date()
+            )
+            end_date = (
+                datetime.date.fromisoformat(self.query_params["end_date"])
+                if self.query_params.get("end_date")
+                else timezone.now().date()
+            )
+        except ValueError:
+            raise ValidationError({"start_date": "Use YYYY-MM-DD dates"})
+        return start_date, max(start_date, end_date)
 
     def annotated_images_filter(self):
         """
@@ -238,20 +238,16 @@ class AnnotationsMixin:
             # annotations of taxa that aren't a TargetSpecies have no species
             else None
         )
-        keys = self.annotation_keys(
-            {"image": "imagePid", "species": "species"},
-            [{"terms": {"species": species_ids}} if species_ids else {"exists": {"field": "species"}}],
-        )
         species_images = {}
-        for key in keys:
-            species_images.setdefault(key["species"], []).append(key["image"])
+        for image_pid, species in self.annotation_keys("orig_id", species_ids):
+            species_images.setdefault(species, []).append(image_pid)
         return {
             "bool": {
                 "should": [
                     {
                         "bool": {
                             "filter": [
-                                {"terms": {"imagePid": images}},
+                                {"terms": {"imagePid": sorted(images)}},
                                 {
                                     "bool": {
                                         "should": [
@@ -285,39 +281,29 @@ class AnnotationsMixin:
 
     def fetch_annotations(self, bin_pid, image_pids=None, species=None):
         """The annotations of a Bin's images, ordered by image number."""
-        filters = [
-            {"term": {"binPid": bin_pid}},
-            {"terms": {"status": self.get_annotation_statuses()}},
-        ]
+        annotations = self.annotations_queryset().filter(bin_pid=bin_pid)
         if image_pids is not None:
-            filters.append({"terms": {"imagePid": list(image_pids)}})
+            annotations = annotations.filter(orig_id__in=list(image_pids))
         if species:
-            filters.append({"term": {"species": species}})
-        response = connect_opensearch().search(
-            index=ANNOTATIONS_INDEX_NAME,
-            body={
-                "size": self.annotations_limit,
-                "query": {"bool": {"filter": filters}},
-                "sort": [{"imageNumber": "asc"}, {"projectId": "asc"}],
-            },
-            # no annotations until the index is created by the first sync
-            ignore_unavailable=True,
-            request_timeout=30,
-        )
-        return [self.format_annotation(hit["_source"]) for hit in response["hits"]["hits"]]
+            annotations = annotations.filter(target_species__species_id=species)
+        annotations = annotations.select_related("taxon", "target_species", "project").order_by(
+            "image_number", "project__project_id", "object_id"
+        )[: self.annotations_limit]
+        return [self.format_annotation(annotation) for annotation in annotations]
 
-    def format_annotation(self, source):
+    def format_annotation(self, annotation):
+        taxon = annotation.taxon
         return OrderedDict(
-            image_pid=source["imagePid"],
-            dataset_id=source.get("datasetId"),
-            status=source["status"],
-            species=source.get("species"),
-            taxon_id=source.get("taxonId"),
-            taxon_name=source.get("taxonName"),
-            taxon_lineage=source.get("taxonLineage", []),
-            annotated_at=source.get("annotatedAt"),
-            ecotaxa_project_id=source.get("projectId"),
-            ecotaxa_object_id=source.get("objectId"),
+            image_pid=annotation.orig_id,
+            dataset_id=annotation.dataset_id or None,
+            status=annotation.status,
+            species=annotation.target_species.species_id if annotation.target_species else None,
+            taxon_id=taxon.taxon_id if taxon else None,
+            taxon_name=(taxon.display_name or taxon.name) if taxon else None,
+            taxon_lineage=taxon.lineage if taxon else [],
+            annotated_at=annotation.classif_when,
+            ecotaxa_project_id=annotation.project.project_id,
+            ecotaxa_object_id=annotation.object_id,
         )
 
     def try_fetch_annotations(self, *args, **kwargs):
@@ -920,13 +906,9 @@ class AnnotatedBinsMixin(AnnotationsMixin):
         if not self.annotated_only():
             return None
         species_ids = self.get_options()["species_ids"]
-        keys = self.annotation_keys(
-            {"bin": "binPid", "species": "species"},
-            [{"terms": {"species": species_ids}}],
-        )
         bin_species = {}
-        for key in keys:
-            bin_species.setdefault(key["bin"], []).append(key["species"])
+        for bin_pid, species in sorted(self.annotation_keys("bin_pid", species_ids)):
+            bin_species.setdefault(bin_pid, []).append(species)
         return bin_species
 
     @cached_property

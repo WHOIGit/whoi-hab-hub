@@ -50,13 +50,16 @@ def clear_v2_spatial_grid_cache():
     cache.delete_pattern("*/api/v2/ifcb-spatial-grid/*")
 
 
-# v2 endpoints whose cached responses include the EcoTaxa annotations, or are
-# filtered by them ("annotated" param)
-V2_ANNOTATION_CACHE_PATHS = ("ifcb-spatial-grid", "ifcb-bins", "ifcb-bin-locations")
+# v2 endpoints whose cached responses include the EcoTaxa data: the EcoTaxa layer,
+# and the IFCB views with EcoTaxa annotations or the "annotated" param
+V2_ANNOTATION_CACHE_PATHS = (
+    "ifcb-spatial-grid", "ifcb-bins", "ifcb-bin-locations",
+    "ecotaxa-objects", "ecotaxa-spatial-grid", "ecotaxa-taxa", "ecotaxa-projects",
+)
 
 
 def clear_v2_annotation_cache():
-    # cleared after an EcoTaxa sync so the new annotations show up right away
-    # instead of when the cached responses expire
+    # cleared after an EcoTaxa sync, or a change to a category's TargetSpecies, so
+    # the new data shows up right away instead of when the cached responses expire
     for path in V2_ANNOTATION_CACHE_PATHS:
         cache.delete_pattern(f"*/api/v2/{path}/*")
